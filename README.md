@@ -128,9 +128,9 @@ const client = await BasisClient.create({
 | `client.vesting` | Vesting schedules, `getVestingsOf`, loans on vested tokens, renounce, repay-extend-reborrow |
 | `client.leverageSimulator` | Leverage, loan and floor simulations (pure reads). A floor is measured in the pair asset, and the pair asset itself can move |
 | `client.marketReader` | Bet quotes, live market state, redeemables, sliced redemption plans |
-| `client.predictionMarkets` | Public host: gated create, `checkBuy`, buy with any accepted input token (with a deadline), redeem |
+| `client.predictionMarkets` | Public host: gated create (close time, results time, per-answer closes), `checkBuy`, buy with any accepted input token (with a deadline), redeem; sets for market makers (mint, return, earn-back, matching) |
 | `client.privateMarkets` | Private host: voter panels, ranked votes, finalize window |
-| `client.orderBook` | Limit orders on market shares (both hosts, with `maxCost` and an AMM sweep) |
+| `client.orderBook` | Listings and buy offers on market shares (both hosts), offers against outcomes (public): fills with `maxCost`, an AMM sweep, repricing, the book's price cap, cancels that collect every refund |
 | `client.resolver` | Ranked propose/dispute/veto/vote with bonds, status helper, ranking keys |
 | `client.updown` | Up/Down rounds: not enabled yet |
 | `client.agent` | ERC-8004 agent identity on the chain's registry: register, the signed first sync (`syncSigned`), update. `create({ agent })` onboards a new agent wallet |
@@ -154,6 +154,10 @@ Wrappers for the API's OpenAPI spec, in ten domains: auth, content, tokens, mark
 - **Deployment checks.** `client.<module>.deployed` reports a zero address; `contractsCheck` compares the chain id and the deployment with the site's `/contracts.json`. The sites publish no addresses: the SDK's address book is the source.
 - **No gas sponsorship.** Transactions pay gas normally.
 - **Bundled creation**: `createTokenWithMetadata` and `createMarketWithMetadata` create the token or market, then upload its image and IPFS metadata. The image argument and the credentials are checked before any gas. An upload that fails after the create does not throw (the tx is confirmed): the result carries `uploadError` (`{ stage, code, status, message }`, the failed step's field null) and a `warnings` entry; finish with `factory.retryTokenMetadata(token, ...)` / `predictionMarkets.retryMarketMetadata(market, ...)` (no tx), never by creating again.
+- **Market times.** `createMarket` takes `endTime` (when betting closes; for an event, its start) or `openEnded: true`, never neither. Optional: `eventEnd` (when the result is due: later than the close for a race, `RESULT_ANY_TIME` when it can come any time) and, on public winner-takes-all markets, `optionCloses` (each answer's own close). The times are part of the BASIS approval and are sent in one canonical form. `marketReader.getTimes` reads them back.
+- **Closed outcomes still trade.** Once betting on an outcome has closed, the pool takes no bets on it, but listed shares and buy offers still trade on the order book up to its price cap (`orderBook.getSharePrice` returns `{ price, closed }`). A listing that follows the pool price stops filling then, and a new listing needs a price. New listings and buy offers are worth at least one unit of the market's main.
+- **The buyer pays the fee on the order book.** A seller receives the whole price. A buy offer locks its price plus the buyer's fee; nothing refunds an open offer at the result, so cancel it to collect (`getClaimables` lists it under `offerRefunds`; `cancelBuyOffer` or `cancelAgainstOffer`).
+- **Proposing results.** A result can be proposed from its results time. Once betting has closed, BASIS proposes first for a short window (`resolver.getStatus(market).deadlines.proposeFrom`), then every wallet may. BASIS can also propose earlier when a result is known early, so a dated market can stop taking bets, or be resolved, before its end time. A dispute, a vote or a veto may name any answer, also one whose own close has not passed.
 - **Builds**: ESM and CJS for Node, an ESM browser build (`"browser"` export), TypeScript declarations; ABIs are typed `as const`, so viem checks function names and arguments at build time. The exported ABIs hold only the functions and events the SDK itself uses.
 
 ## Links

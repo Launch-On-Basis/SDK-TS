@@ -3,7 +3,7 @@ import { ANY_KEYS, type OptionKeys, optionKeys, optsOf } from '../core/opts';
 import { BasisError, ValidationError } from '../core/errors';
 import { checkText, optUint, toAddress, toBool, toUint } from '../core/units';
 import type { CursorPage, E18, Pagination, RawAmount, UsdE18, UsdSource } from './types';
-import type { ApproveMarketParams, MarketApprovalResponse, MarketType } from '../core/marketApproval';
+import { canonicalMarketTimes, RESULT_ANY_TIME, type ApproveMarketParams, type MarketApprovalResponse, type MarketType } from '../core/marketApproval';
 
 /** The indexed (or, on `getMarketResolution`, live) status machine of a market. */
 export type MarketResolutionStatus =
@@ -290,9 +290,10 @@ export interface Order {
   fillable: boolean;
   /**
    * Why an ACTIVE order cannot fill now: `resolved` (the market), `above_price` (priced above the live book price),
-   * `paused` (its host), `invalid_proposed` (public host: INVALID is proposed or backed by a vote); null otherwise.
+   * `paused` (its host), `invalid_proposed` (INVALID is proposed or backed by a vote), `market_priced_closed` (follows
+   * the live price and betting on its answer has closed: cancel it or list it again with a price); null otherwise.
    */
-  unfillableReason?: 'resolved' | 'above_price' | 'paused' | 'invalid_proposed' | null;
+  unfillableReason?: 'resolved' | 'above_price' | 'paused' | 'invalid_proposed' | 'market_priced_closed' | null;
   main: string | null;
   /** The unit a fill costs. */
   pairAsset: string | null;
@@ -334,6 +335,35 @@ export interface MarketOrderBook {
   paused: boolean;
   /** Public host: INVALID is proposed or backed by a vote, so no listing fills until that is settled (left out of `levels`). */
   invalidProposed?: boolean;
+  /** Waiting bids grouped by outcome and price, highest price first per outcome. */
+  buyOffers?: {
+    outcomeId: number;
+    host: string;
+    /** Whole pair-asset units per share x 1e18: what a seller receives per share. */
+    pricePerShare: E18;
+    /** Shares still wanted at this price. */
+    amount: RawAmount;
+    offers: number;
+    /** Oldest first. */
+    offerIds: number[];
+  }[];
+  /** Bets against grouped by the answers they pay on and price. */
+  againstOffers?: {
+    host: string;
+    /** The answer bet against; null when the offers leave out more than one answer. */
+    against: number | null;
+    /** The answers they pay on. */
+    outcomes: number[];
+    /** Whole pair-asset units per unit of payout x 1e18. */
+    price: E18;
+    /** Payout still wanted at this price (18 decimals). */
+    units: RawAmount;
+    offers: number;
+    /** Oldest first. */
+    bundleIds: number[];
+  }[];
+  /** More than 2,000 offers: the rest are left out (filter by `outcomeId`). */
+  offersTruncated?: boolean;
   note: string;
 }
 
@@ -409,7 +439,12 @@ export interface MarketResolution {
     disputeHouse?: RawAmount | null;
     veto: RawAmount | null;
   } | null;
-  canProposeAt: { creator: number; others: number } | null;
+  /**
+   * When a proposal is accepted (unix s): `house` = BASIS house wallets, 0 = any result at any time on a dated market,
+   * so a market can have a live proposal before its close; `public` = every other wallet, from the results time (after
+   * the house window once betting has closed). Both 0 on an open-ended market. null once a proposal stands.
+   */
+  canProposeAt: { house: number; public: number } | null;
   proposal: {
     proposer: string;
     originalKey: string;
@@ -521,7 +556,7 @@ export interface WalletMarket {
     costComplete?: boolean | null;
   }[];
   seed: { amount: RawAmount; asset: string | null; token: RawAmount | null; usdE18: UsdE18; usdSource: UsdSource } | null;
-  /** Book sales, net of fees. */
+  /** What the wallet received from book sales (the buyer pays the fee: a sale pays the whole price). */
   soldPair: RawAmount | null;
   redeemed: RawAmount;
   sharesSource: 'index' | 'live' | null;
@@ -691,8 +726,8 @@ export interface RunDraftJobOptions {
 const RUN_DRAFT_JOB_KEYS = optionKeys<RunDraftJobOptions>({ timeoutMs: true, pollIntervalMs: true });
 /** The keys of `approveMarket` (the type lives with the approval check, core/marketApproval). */
 const APPROVE_MARKET_KEYS = optionKeys<ApproveMarketParams>({
-  marketType: true, name: true, symbol: true, description: true, outcomes: true, endTime: true, main: true, seedAmount: true,
-  privateEvent: true,
+  marketType: true, name: true, symbol: true, description: true, outcomes: true, endTime: true, eventEnd: true, optionCloses: true,
+  main: true, seedAmount: true, privateEvent: true,
 });
 
 const AUTH = 'keyOrSession' as const;
@@ -810,6 +845,12 @@ function endTimeNumber(endTime: unknown): number {
   if (v > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new ValidationError('endTime', `endTime must be unix seconds (at most ${Number.MAX_SAFE_INTEGER}), got ${v}.`);
   }
+  return Number(v);
+}
+
+/** A unix-seconds value as the route takes it (a JSON number): at most 2^53 - 1, else ValidationError(field). */
+function secondsNumber(v: bigint, field: string): number {
+  if (v > BigInt(Number.MAX_SAFE_INTEGER)) throw new ValidationError(field, `${field} must be unix seconds (at most ${Number.MAX_SAFE_INTEGER}), got ${v}.`);
   return Number(v);
 }
 
@@ -1145,10 +1186,16 @@ export class MarketsApi extends ApiCore {
    * `retryAfter` seconds (`retryAfterMs` in the body). This wrapper does not retry.
    * Each approval is single-use; rate limits apply per wallet and per day.
    *
-   * `endTime` (unix seconds, 0 = open-ended, the default) is always sent: the route requires it and signs it into
-   * `contentHash`, so it must equal the `endTime` given to `createMarket`. The answer's `signed` carries it. It must
-   * be a whole number (ValidationError('endTime') otherwise), and `outcomes` an array (ValidationError('outcomes')),
-   * both before any request. `seedAmount` (raw pair-asset units) and `privateEvent` go only with `main`; when given
+   * `endTime` (unix seconds, 0 = open-ended, the default), `eventEnd` (when the result is due: 0 = at the close, the
+   * default; `RESULT_ANY_TIME` (1) = any time) and `optionCloses` (each answer's own close, public markets only; [] =
+   * none, the default) are always sent: the route requires them and signs them into `contentHash`, so they must equal
+   * what `createMarket` sends (it sends the signed values). They go in the one canonical form: an `eventEnd` equal to
+   * `endTime` as 0, one already past (this machine's clock) as 1; `optionCloses` entries equal to `endTime` as 0, a
+   * list of only 0s as []. An `eventEnd` without an `endTime` is ValidationError('eventEnd'); per-answer closes on a
+   * private market, or without an `endTime`, ValidationError('optionCloses'). The answer's `signed` carries the three:
+   * an echo that differs from what was sent is ValidationError('Invalid approval'); a field it does not echo is the sent
+   * value. Each must be a whole number (ValidationError('endTime' / 'eventEnd' / 'optionCloses') otherwise), and
+   * `outcomes` an array (ValidationError('outcomes')), all before any request. `seedAmount` (raw pair-asset units) and `privateEvent` go only with `main`; when given
    * they are checked before any request either way: `seedAmount` a whole number (ValidationError('seedAmount')),
    * `privateEvent` true or false (ValidationError('privateEvent')). null is absent, as None in PY (`description` too).
    * `name`, `symbol` and every outcome are signed into `contentHash`, so each must be well-formed text (no lone
@@ -1162,12 +1209,24 @@ export class MarketsApi extends ApiCore {
     for (const o of p.outcomes) checkText(o, 'outcomes');
     const seedAmount = p.seedAmount == null ? undefined : toUint(p.seedAmount, 'seedAmount');
     const privateEvent = p.privateEvent == null ? undefined : toBool(p.privateEvent, 'privateEvent');
+    const endTime = endTimeNumber(p.endTime);
+    const times = canonicalMarketTimes(endTime, p.eventEnd ?? null, p.optionCloses ?? null, p.marketType === 'private' ? 'private' : 'public');
+    if (times.eventEnd !== 0n && endTime === 0) {
+      throw new ValidationError('eventEnd', 'eventEnd needs a dated market: an open-ended market (endTime 0) sends eventEnd 0.');
+    }
+    if (times.optionCloses.length && endTime === 0) {
+      throw new ValidationError('optionCloses', 'optionCloses needs a dated market: an open-ended market (endTime 0) sends [].');
+    }
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const eventEnd = times.eventEnd > RESULT_ANY_TIME && times.eventEnd <= now ? RESULT_ANY_TIME : times.eventEnd;
     const body: Record<string, unknown> = {
       marketType: p.marketType,
       name: p.name,
       symbol: p.symbol,
       outcomes: p.outcomes,
-      endTime: endTimeNumber(p.endTime),
+      endTime,
+      eventEnd: secondsNumber(eventEnd, 'eventEnd'),
+      optionCloses: times.optionCloses.map((c) => secondsNumber(c, 'optionCloses')),
     };
     if (p.description != null) body.description = p.description;
     if (p.main) {
@@ -1191,6 +1250,18 @@ export class MarketsApi extends ApiCore {
         cached: json.cached,
       };
     }
+    const echo = json.signed ?? {};
+    const sentCloses = body.optionCloses as number[];
+    if (echo.eventEnd != null && String(echo.eventEnd) !== String(body.eventEnd)) {
+      throw new ValidationError('Invalid approval', `The approval signs eventEnd ${echo.eventEnd}, but ${body.eventEnd} was sent.`);
+    }
+    if (echo.optionCloses != null && (!Array.isArray(echo.optionCloses) || echo.optionCloses.length !== sentCloses.length
+        || echo.optionCloses.some((c: unknown, i: number) => String(c) !== String(sentCloses[i])))) {
+      throw new ValidationError('Invalid approval', `The approval signs optionCloses ${JSON.stringify(echo.optionCloses)}, but [${sentCloses.join(', ')}] was sent.`);
+    }
+    if (echo.endTime != null && String(echo.endTime) !== String(endTime)) {
+      throw new ValidationError('Invalid approval', `The approval signs endTime ${echo.endTime}, but ${endTime} was sent.`);
+    }
     return {
       approved: true,
       decision: 'approve',
@@ -1199,7 +1270,9 @@ export class MarketsApi extends ApiCore {
         name: String(json.signed?.name),
         symbol: String(json.signed?.symbol),
         outcomes: (json.signed?.outcomes ?? []).map(String),
-        ...(json.signed?.endTime !== undefined && json.signed?.endTime !== null ? { endTime: json.signed.endTime } : {}),
+        endTime: echo.endTime != null ? echo.endTime : endTime,
+        eventEnd: body.eventEnd as number,
+        optionCloses: [...sentCloses],
       },
       signature: json.signature,
       deadline: BigInt(json.deadline),

@@ -1,5 +1,5 @@
-import { type Address, formatUnits, getAddress, isAddressEqual, parseUnits, zeroAddress } from 'viem';
-import { ERC20Abi, FactoryTokenAbi, MarketResolverAbi, SwapAbi, TaxesAbi, TrancheMarketAbi, TrancheMarketPrivateAbi } from '../abis';
+import { type Address, formatUnits, getAddress, isAddressEqual, zeroAddress } from 'viem';
+import { ERC20Abi, MainTokenAbi, SwapAbi, TaxesAbi, TrancheMarketAbi, TrancheMarketPrivateAbi } from '../abis';
 import { isZeroAddress } from '../config/addresses';
 import type { HostKind, HostRef } from './MarketReader';
 import { BaseModule, type TxResult } from '../core/BaseModule';
@@ -8,23 +8,19 @@ import { BasisContractError, rpcErrorKind } from '../core/revert';
 import { addMissingEventWarning } from '../core/events';
 import { isAssetPaused, pairAssetPaused } from '../core/loans';
 import { type AmountOf, amountOf } from '../core/amounts';
+import { multicall, type MulticallRead } from '../core/multicall';
 import { optionKeys, optsOf } from '../core/opts';
 import { type Amount, maxWithSlippage, optUint, parseAmount, toAddress, toAmount, toBool, toUint } from '../core/units';
-import { trimAscii } from './metadataFields';
+import { parseBookPrice, PRICE_ONE } from '../core/marketBook';
 
-/**
- * Book prices are whole pair-asset units per share, scaled by 1e18: 1e18 = one USDG per share on a USDG main. They are
- * not the odds (`marketReader.getAllOutcomes` reports those).
- */
-const PRICE_ONE = 10n ** 18n;
-/** Lowest limit price the host takes: 0.001 of the pair asset per share (0 means market-priced). */
-const PRICE_MIN = PRICE_ONE / 1000n;
-/** Highest limit price the host takes: 1,000,000 of the pair asset per share. */
-const PRICE_MAX = PRICE_ONE * 1_000_000n;
 /** Order reads per batch in `getMarketOrders`. */
 const READ_BATCH = 50;
 /** A sweep spends its rest on the pool only above this (raw pair asset: fill dust). */
 const AMM_DUST = 255n;
+/** Sell orders one sweep takes at most (about 360k gas each on the full fee path; the contract sets no limit). */
+export const MAX_SWEEP_ORDERS = 25;
+/** Headroom on a buy offer's escrow approval, bps of its price: the fee rate can move between the quote and the send. */
+const ESCROW_HEADROOM_BPS = 100n;
 
 /** A market host: `'public'` (`addresses.tranche`), `'private'` (`addresses.tranchePrivate`) or a host address. */
 
@@ -71,15 +67,143 @@ export interface MarketOrder {
   active: boolean;
 }
 
-/** `getBuyOrderCost`: what filling `fill` shares costs `buyer`, in the market's pair asset. */
+/**
+ * `getBuyOrderCost`: what filling `fill` shares costs `buyer`, in the market's pair asset. On the book the buyer pays
+ * the fee, always; the seller receives the whole price.
+ */
 export interface BuyOrderCost {
-  /** The fill's base price (before fees). */
+  /** The fill's base price (before the fee). */
   baseCost: Amount;
+  /** The buyer's fee on top of the price. */
   buyerTax: Amount;
-  /** What the buyer pays (base + buyer tax): `buyOrder`'s `maxCost` is derived from this. */
+  /** What the buyer pays (the price + the buyer's fee): `buyOrder`'s `maxCost` is derived from this. */
   totalCostToBuyer: Amount;
-  /** What the seller receives after their tax. */
+  /** What the seller receives: the whole price (a seller who minted sets may also earn back part of the buyer's fee). */
   netToSeller: Amount;
+}
+
+/** `getSharePrice`: the book's price cap of an outcome now. */
+export interface BookPrice {
+  /**
+   * The highest price a listed share can be bought at now, pair asset per share (1e18 scale): the pool's live price
+   * while betting on the outcome is open; once it has closed, 99% of the most one share can be paid. 0 while nothing can
+   * fill (a resolved market, a possible void, a closed outcome nobody holds).
+   */
+  price: bigint;
+  /**
+   * Betting on the outcome has closed (its close, a live proposal, a first panel vote, the result): market-priced
+   * listings no longer fill, and a new listing needs a price.
+   */
+  closed: boolean;
+}
+
+/** A buy offer: shares wanted at a price, its money locked in the market host (`getBuyOffers`). */
+export interface BuyOffer {
+  offerId: bigint;
+  market: Address;
+  host: Address;
+  hostKind: HostKind;
+  buyer: Address;
+  outcomeId: number;
+  /** Shares still wanted (raw, 18 decimals). */
+  amount: bigint;
+  /** The price offered: pair asset per share, scaled by 1e18. */
+  pricePerShare: bigint;
+  /** `pricePerShare` as a decimal string of the pair asset per share ("0.42"). */
+  price: string;
+  /** Still taking sales. */
+  active: boolean;
+  /** The money still locked (raw pair asset: the price of what is left, plus the buyer's fee). */
+  escrow: bigint;
+  /** Money its buyer can take back now with `cancelBuyOffer` (an open offer, or a done one whose refund was refused). */
+  refundable: boolean;
+}
+
+export interface GetBuyOffersOptions extends HostOptions {
+  /** Only offers still taking sales (default false). */
+  activeOnly?: boolean | null;
+  /** Only offers on this outcome. */
+  outcome?: number | null;
+  /** Only this wallet's offers. */
+  buyer?: Address | null;
+}
+const GET_BUY_OFFERS_KEYS = optionKeys<GetBuyOffersOptions>({ host: true, activeOnly: true, outcome: true, buyer: true });
+
+export interface PlaceBuyOfferResult extends TxResult {
+  /** The new offer's id (`BuyOfferCreated`; null when the event is missing). */
+  offerId: bigint | null;
+  /** Shares wanted (raw, 18 decimals). */
+  amount: bigint;
+  /** The price sent: pair asset per share, scaled by 1e18. */
+  pricePerShare: bigint;
+  /** The money locked: the price of the shares plus your fee (`BuyOfferCreated.escrow`; the quote when the event is missing). */
+  escrow: Amount;
+}
+
+export interface CancelBuyOfferResult extends TxResult {
+  offerId: bigint;
+  /** What came back (`BuyOfferClosed.refund`; null when the event is missing). */
+  refund: Amount | null;
+}
+
+/**
+ * An offer against outcomes on a public market (`getAgainstOffers`): it buys a payout of `units` market tokens if any
+ * outcome in `outcomes` wins, its money locked in the market host.
+ */
+export interface AgainstOffer {
+  offerId: bigint;
+  market: Address;
+  host: Address;
+  buyer: Address;
+  /** The outcomes it pays on: every outcome but the ones it is against. */
+  outcomes: number[];
+  /** Payout still wanted (raw market tokens, 18 decimals). */
+  units: bigint;
+  /** The price offered: pair asset per unit of payout, scaled by 1e18. */
+  pricePerUnit: bigint;
+  /** `pricePerUnit` as a decimal string of the pair asset per unit ("0.42"). */
+  price: string;
+  /** Still taking sales. */
+  active: boolean;
+  /** The money still locked (raw pair asset). */
+  escrow: bigint;
+  /** Money its buyer can take back now with `cancelAgainstOffer` (an open offer, or a done one whose refund was refused). */
+  refundable: boolean;
+}
+
+export interface GetAgainstOffersOptions {
+  /** Only offers still taking sales (default false). */
+  activeOnly?: boolean | null;
+  /** Only this wallet's offers. */
+  buyer?: Address | null;
+}
+const GET_AGAINST_OFFERS_KEYS = optionKeys<GetAgainstOffersOptions>({ activeOnly: true, buyer: true });
+
+export interface CancelAgainstOfferResult extends TxResult {
+  offerId: bigint;
+  /** What came back (read from the cancel's event; null when the event is missing). */
+  refund: Amount | null;
+}
+
+/** One change of `repriceOrders`: a sell order of yours and its new price. */
+export interface RepriceChange {
+  orderId: bigint | number;
+  /** The new price, pair asset per share: a number/string like 0.42, or a bigint scaled by 1e18. Never 0. */
+  pricePerShare: number | string | bigint;
+}
+
+/** Why `repriceOrders` passed an order over (it keeps its old price). */
+export type RepricePassedReason = 'inactive' | 'order too small' | 'changed meanwhile';
+
+export interface RepriceOrdersResult extends TxResult {
+  /** The orders that took their new price (`OrderRepriced`), in log order. */
+  repriced: { orderId: bigint; pricePerShare: bigint }[];
+  /**
+   * The orders sent that kept their old price: filled or cancelled ('inactive'), what is left of them worth under one
+   * unit of the market's main at the new price ('order too small': cancel that one instead), or one that changed after
+   * the reads ('changed meanwhile'). A reprice that passes some over is a result, not an error.
+   */
+  passedOver: { orderId: bigint; reason: RepricePassedReason }[];
 }
 
 /** `getBuyOrderAmountsOut`: how many shares `budget` fills on one order, as `buyer`. */
@@ -96,7 +220,7 @@ export interface BuyOrderAmountsOut {
 
 export interface BuyOrderOptions extends HostOptions {
   /**
-   * Explicit ceiling on what the buyer pays (raw pair asset, buyer tax included), never 0 (a fraction, a string or 0:
+   * Explicit ceiling on what the buyer pays (raw pair asset, your fee included), never 0 (a fraction, a string or 0:
    * `ValidationError('maxCost')`, checked before any read). Omit to derive it from `getBuyOrderCost`.
    */
   maxCost?: bigint;
@@ -149,11 +273,11 @@ export interface OrderFill {
   outcomeId: number;
   /** Shares bought. */
   amount: bigint;
-  /** The fill's base price, before fees. */
+  /** The fill's base price, before the fee. */
   cost: Amount;
-  /** What the buyer paid, buyer tax included. */
+  /** What the buyer paid: the price plus the buyer's fee. */
   buyerPaid: Amount;
-  /** What the seller received after their tax. */
+  /** What the seller received: the price, plus any part of the buyer's fee the seller earned back. */
   sellerNet: Amount;
 }
 
@@ -233,18 +357,23 @@ type MarketData = {
 
 /**
  * The P2P order book of both prediction-market hosts. Sellers list shares at a price in the market's pair asset
- * (locked, not escrowed); buyers fill at or below the live share price (`getSharePrice`) and pay in that pair asset.
- * Every write syncs to `/api/v1/sync`, which decodes the order events.
+ * (locked, not escrowed); buyers fill at or below the book's price cap (`getSharePrice`) and pay in that pair asset,
+ * plus their fee: the buyer pays the fee, always, and a seller receives the whole price. Buyers can also leave buy
+ * offers (their money locked in the host) for holders to sell into. Every write syncs to `/api/v1/sync`, which decodes
+ * the order events.
  */
 export class OrderBookModule extends BaseModule {
   private readonly hostCache = new Map<string, Promise<Host>>();
 
 
   /**
-   * List `amount` shares of `outcome` for sale: raw bigint (18 decimals) or a human number/string ("2.5" shares).
-   * @param pricePerShare the pair asset per share: a number/string like 1.25, or a bigint scaled by 1e18. 0 = the live
-   *   share price at fill time; else 0.001 to 1,000,000. A price above the live share price lists, but fills only once
-   *   the live price reaches it.
+   * List `amount` shares of `outcome` for sale: raw bigint (18 decimals) or a human number/string ("2.5" shares). The
+   * buyer pays the fee: you receive the whole price.
+   * @param pricePerShare the pair asset per share: a number/string like 1.25, or a bigint scaled by 1e18. 0 = follow the
+   *   pool's live price (only while betting on the outcome is open: once it has closed a price is needed, rule 'Price
+   *   needed', and a market-priced listing stops filling); else 0.001 to 1,000,000. A price above the book's cap lists,
+   *   but fills only once the cap reaches it. The listing must be worth at least one unit of the market's main (about
+   *   $1 on a $10,000 pool) at its price (a market-priced one at the live price): rule 'order too small'.
    */
   async listOrder(market: Address, outcome: number, amount: bigint | number | string, pricePerShare: number | string | bigint, opts: HostOptions | null = {}): Promise<ListOrderResult> {
     const o = optsOf(opts, HOST_KEYS);
@@ -256,6 +385,11 @@ export class OrderBookModule extends BaseModule {
     const md = await this.marketData(host, market);
     if (md.resolved) throw new ValidationError('market resolved', 'This market is resolved. Listings are closed.');
     await this.checkOutcome(host, market, outcome);
+    const cap = await this.ceiling(host, market, outcome);
+    if (price === 0n && cap.closed) {
+      throw new ValidationError('Price needed', `Betting on outcome ${outcome} has closed, so a listing can no longer follow the pool price: give a price.`);
+    }
+    await this.checkMinOrder(md, shares, price === 0n ? cap.price : price, 'listing');
     const me = this.account;
     const [held, locked] = await Promise.all([
       this.read(host, 'getUserShares', [market, me, outcome]),
@@ -288,11 +422,13 @@ export class OrderBookModule extends BaseModule {
 
   /**
    * Fill `fill` shares of one order: raw bigint (18 decimals) or a human number/string. Pays in the market's pair
-   * asset (approved to the host). `maxCost` defaults to the quoted `totalCostToBuyer` plus slippage. `fill` in the
-   * result is what the tx bought (`OrderFilled`). On the public host no order fills while INVALID is proposed or
-   * backed by a vote (rule `'Invalid proposed'`). A fill that carries a fee (buyer or seller tax) is refused before
-   * the approval while the host cannot take fees (`'convert closed'`) or the market's main is on a paused pair
-   * (`'pair not active'`). Every fill is refused before the approval while the issuer
+   * asset (approved to the host): the price plus your fee (the seller receives the whole price). `maxCost` defaults to
+   * the quoted `totalCostToBuyer` plus slippage. `fill` in the result is what the tx bought (`OrderFilled`). An order
+   * fills at its price only at or under the book's cap (`getSharePrice`); a market-priced order fills at the pool price
+   * while betting on its outcome is open and not at all once it has closed (rule 'orderPrice'). On both hosts no order
+   * fills while the book is stopped: INVALID proposed or backed by a vote (rule `'Invalid proposed'`). A fill that
+   * carries a fee is refused before the approval while the host cannot take fees (`'convert closed'`) or the market's
+   * main is on a paused pair (`'pair not active'`). Every fill is refused before the approval while the issuer
    * of the pair asset has paused it (`'pair asset paused'`: the fill is paid in it). When the fill's simulation fails
    * because the seller can't receive the pair asset right now (the token refuses transfers to that wallet), the rule is
    * `'sellerBlocked'`.
@@ -313,8 +449,8 @@ export class OrderBookModule extends BaseModule {
     ]);
     if (paused) throw new ValidationError('host paused', 'Trading is paused on this market host right now.');
     if (md.resolved) throw new ValidationError('market resolved', 'This market is resolved. Trading is closed.');
-    await this.checkInvalidLive(host, market);
-    const block = this.fillBlock(order, me, await this.currentPrice(host, market, order.outcomeId, md));
+    await this.checkBookOpen(host, market);
+    const block = this.fillBlock(order, me, await this.ceiling(host, market, order.outcomeId));
     if (block) throw block;
     if (amount === 0n || amount > order.amount) {
       throw new ValidationError('fillAmount', `Fill must be above 0 and at most the ${order.amount} shares left on order ${id}.`);
@@ -331,7 +467,7 @@ export class OrderBookModule extends BaseModule {
     if (balance < quote.totalCostToBuyer) {
       throw new ValidationError('insufficient balance', `Not enough pair asset: the fill costs ${quote.totalCostToBuyer}, you hold ${balance} (raw).`);
     }
-    if (quote.totalCostToBuyer > quote.netToSeller) await this.checkFeePath(host, market, md);
+    if (quote.buyerTax > 0n && !(await this.earnBackCovers(host, market, order.seller, quote.buyerTax))) await this.checkFeePath(host, market, md);
     await this.refusePausedPair(md);
 
     await this.ensureAllowance(md.usdc, host.address, maxCost);
@@ -353,14 +489,15 @@ export class OrderBookModule extends BaseModule {
    * Sweep several orders on `outcome` with a pair-asset `budget`: raw bigint or a human number/string in the pair
    * asset's decimals. Orders only by default: the unspent budget stays with the buyer. With `opts.amm` the rest buys
    * the AMM (`inputToken` = the pair asset; the AMM bet rules of `checkBuy` apply when the rest is above fill dust, 255
-   * raw: below it no AMM leg runs) and the whole budget is approved. `minShares` defaults to the quoted shares
-   * (order quotes, + `estimateSharesOut` with `amm`) minus slippage. As on chain, an order the host cannot fill is
-   * skipped: another outcome, your own, priced above the live share price, already filled or cancelled. Without `amm`,
-   * when that leaves nothing to fill, the first skipped order's rule is thrown (`orderOutcome`, `ownOrder`,
-   * `orderPrice`). On the public host a sweep that would fill an order is refused while INVALID is proposed or backed
-   * by a vote (`'Invalid proposed'`). A sweep whose fills carry a fee (buyer or seller tax) is refused before the
-   * approval while the host cannot take fees (`'convert closed'`) or the market's main is on a paused pair (`'pair not
-   * active'`), with or without `amm`; every sweep is refused before the approval while the issuer of the pair asset has
+   * raw: below it no AMM leg runs, and none once betting on the outcome has closed: the rest then stays with the buyer)
+   * and the whole budget is approved. `minShares` defaults to the quoted shares (order quotes, + `estimateSharesOut`
+   * with `amm`) minus slippage. As on chain, an order the host cannot fill is skipped: another outcome, your own, priced
+   * above the book's cap, market-priced after the close, already filled or cancelled. Without `amm`, when that leaves
+   * nothing to fill, the first skipped order's rule is thrown (`orderOutcome`, `ownOrder`, `orderPrice`). A sweep with
+   * an open order on the outcome is refused while the book is stopped (INVALID proposed or backed by a vote, either
+   * host: `'Invalid proposed'`), before the per-order rules. At most 25 orders per sweep (`'orderIds'`). A sweep whose
+   * fills carry a fee is refused before the approval while the host cannot take fees (`'convert closed'`) or the
+   * market's main is on a paused pair (`'pair not active'`), with or without `amm`; every sweep is refused before the approval while the issuer of the pair asset has
    * paused it (`'pair asset paused'`: the budget is paid in it). When the sweep's simulation fails, the sellers of the
    * orders it would fill are
    * checked: orders whose seller can't receive the pair asset right now (the token refuses transfers to that wallet)
@@ -378,6 +515,9 @@ export class OrderBookModule extends BaseModule {
     if (!Array.isArray(idsIn)) throw new ValidationError('orderIds', 'orderIds must be an array of order ids.');
     const ids = idsIn.map((o) => toUint(o, 'orderIds'));
     if (new Set(ids.map(String)).size !== ids.length) throw new ValidationError('orderIds', 'Order ids must not repeat.');
+    if (ids.length > MAX_SWEEP_ORDERS) {
+      throw new ValidationError('orderIds', `A sweep takes at most ${MAX_SWEEP_ORDERS} orders (one transaction's gas); got ${ids.length}. Split it.`);
+    }
     const host = await this.resolveHost(market, options.host);
     const me = this.account;
     const [md, paused] = await Promise.all([this.marketData(host, market), this.read(host, 'paused', [])]);
@@ -450,18 +590,19 @@ export class OrderBookModule extends BaseModule {
     me: Address, opts: BuyOrdersOptions,
   ): Promise<SweepPlan> {
     const ids = orders.map((o) => o.orderId);
-    const price = await this.currentPrice(host, market, outcome, md);
+    const cap = await this.ceiling(host, market, outcome);
+    if (orders.some((o) => o.active && o.outcomeId === outcome)) await this.checkBookOpen(host, market);
     let remaining = total;
     let quotedShares = 0n;
     let skipped: ValidationError | null = null;
     const fillable: MarketOrder[] = [];
-    /** The fills quoted, as the host makes them: shares and buyer tax per order. */
-    const fills: { orderId: bigint; fill: bigint; buyerTax: bigint }[] = [];
+    /** The fills quoted, as the host makes them: shares and the buyer's fee per order. */
+    const fills: { orderId: bigint; seller: Address; fill: bigint; buyerTax: bigint }[] = [];
     for (const o of orders) {
       if (!o.active) continue;
       const block = o.outcomeId !== outcome
         ? new ValidationError('orderOutcome', `Order ${o.orderId} is on outcome ${o.outcomeId}, not ${outcome}.`)
-        : this.fillBlock(o, me, price);
+        : this.fillBlock(o, me, cap);
       if (block) {
         skipped ??= block;
         continue;
@@ -471,16 +612,26 @@ export class OrderBookModule extends BaseModule {
         quotedShares += q.fill;
         remaining -= q.totalCostToBuyer;
         fillable.push(o);
-        fills.push({ orderId: o.orderId, fill: q.fill, buyerTax: q.buyerTax });
+        fills.push({ orderId: o.orderId, seller: o.seller, fill: q.fill, buyerTax: q.buyerTax });
       }
       if (remaining === 0n) break;
     }
-    if (quotedShares > 0n) await this.checkInvalidLive(host, market);
-    if (await this.fillsCarryFee(host, market, fills, me)) await this.checkFeePath(host, market, md);
+    const feesBySeller = new Map<string, { seller: Address; fee: bigint }>();
+    for (const f of fills) {
+      if (f.buyerTax === 0n) continue;
+      const k = f.seller.toLowerCase();
+      feesBySeller.set(k, { seller: f.seller, fee: (feesBySeller.get(k)?.fee ?? 0n) + f.buyerTax });
+    }
+    for (const { seller, fee } of feesBySeller.values()) {
+      if (!(await this.earnBackCovers(host, market, seller, fee))) {
+        await this.checkFeePath(host, market, md);
+        break;
+      }
+    }
     if (!amm && quotedShares === 0n && skipped) throw skipped;
     let ammAmount = 0n;
     let ammShares = 0n;
-    if (amm && remaining > AMM_DUST) {
+    if (amm && remaining > AMM_DUST && !cap.closed) {
       const markets = host.kind === 'private' ? this.client.privateMarkets : this.client.predictionMarkets;
       if (!isAddressEqual(markets.address, host.address)) {
         throw new ValidationError('host', `An AMM sweep needs the address-book ${host.kind} host (${markets.address}), not ${host.address}.`);
@@ -497,6 +648,9 @@ export class OrderBookModule extends BaseModule {
       } catch (e) {
         if (!(e instanceof ValidationError && e.rule === 'minBet')) throw e;
       }
+    }
+    if (amm && cap.closed && quotedShares === 0n) {
+      throw skipped ?? new ValidationError('Betting closed', `Betting on outcome ${outcome} has closed: only listed shares can be bought, and none of these orders fills now.`);
     }
     const quotedCost = total - remaining + ammAmount;
     const minShares = await this.resolveMin(opts.minShares ?? undefined, opts.slippageBps ?? undefined, async () => quotedShares, 'trade', 'minShares');
@@ -591,7 +745,8 @@ export class OrderBookModule extends BaseModule {
 
   /**
    * Cost of filling `fill` shares (raw bigint, 18 decimals, or a human number/string) of an order, in the market's
-   * pair asset, priced at `buyer`'s tax rate (default: the signer).
+   * pair asset, with `buyer`'s fee (default: the signer). The seller receives the whole price (`netToSeller`). A plain
+   * cost sum: it does not check that the order can fill (`getBuyOrderAmountsOut` does).
    */
   async getBuyOrderCost(market: Address, orderId: bigint | number, fill: bigint | number | string, buyer?: Address, opts: HostOptions | null = {}): Promise<BuyOrderCost> {
     const o = optsOf(opts, HOST_KEYS);
@@ -620,17 +775,233 @@ export class OrderBookModule extends BaseModule {
   }
 
   /**
-   * The live share price of `outcome`, in the book's unit: whole pair-asset units per share, scaled by 1e18. An order
-   * fills only at or below it, and a market-priced order fills at it. It moves with bets and with the market token's
-   * price.
+   * The book's price cap of `outcome` now (`price`, whole pair-asset units per share, scaled by 1e18) and whether
+   * betting on it has closed (`closed`). An order fills only at or below the cap. While betting is open the cap is the
+   * pool's live price (a market-priced order fills at it); once it has closed, 99% of the most one share can be paid,
+   * and market-priced orders no longer fill. It moves with bets and with the market token's price. 0 while nothing can
+   * fill (resolved, a possible void, a closed outcome nobody holds).
    */
-  async getSharePrice(market: Address, outcome: number, opts: HostOptions | null = {}): Promise<bigint> {
+  async getSharePrice(market: Address, outcome: number, opts: HostOptions | null = {}): Promise<BookPrice> {
     const o = optsOf(opts, HOST_KEYS);
     market = toAddress(market, 'market');
     const host = await this.resolveHost(market, o.host);
-    const md = await this.marketData(host, market);
+    await this.marketData(host, market);
     await this.checkOutcome(host, market, outcome);
-    return this.currentPrice(host, market, outcome, md);
+    return this.ceiling(host, market, outcome);
+  }
+
+  /**
+   * Whether the book trades now on `market`: fills of sell orders and sales into buy offers. False while the host is
+   * paused, the market is resolved, or a void is possible (INVALID proposed, or backed by a panel vote). Listing,
+   * repricing and cancelling stay open while it is false (not after the result).
+   */
+  async isBookOpen(market: Address, opts: HostOptions | null = {}): Promise<boolean> {
+    const o = optsOf(opts, HOST_KEYS);
+    market = toAddress(market, 'market');
+    const host = await this.resolveHost(market, o.host);
+    return this.read(host, 'bookOpen', [market]);
+  }
+
+
+  /**
+   * Leave a buy offer: `amount` shares of `outcome` (raw bigint, 18 decimals, or a human number/string) at
+   * `pricePerShare` (pair asset per share: a number/string like 0.42, or a bigint scaled by 1e18; 0.001 to 1,000,000,
+   * never 0). Locks the price of the shares plus your fee in the market's pair asset (approved to the host, with a
+   * little headroom in case your fee rate moves before it lands); holders sell into it at its price, any time before
+   * the result, and what it does not use comes back when it is done or cancelled. It fills only while its price is at
+   * or under the book's cap (`getSharePrice`): above it, it waits. Worth at least one unit of the market's main
+   * ('order too small'). Refused before the approval: host paused ('host paused'), unknown or resolved market, outcome
+   * out of range ('outcome'), the pair asset's decimals ('pair unit'), the balance ('insufficient balance'), a paused
+   * pair asset ('pair asset paused'). Both hosts. Nothing refunds an open offer at the result: cancel it to collect.
+   */
+  async placeBuyOffer(market: Address, outcome: number, amount: bigint | number | string, pricePerShare: number | string | bigint, opts: HostOptions | null = {}): Promise<PlaceBuyOfferResult> {
+    const o = optsOf(opts, HOST_KEYS);
+    market = toAddress(market, 'market');
+    const price = parseBookPrice(pricePerShare, false);
+    const shares = parseAmount(amount, 18, 'amount');
+    if (shares === 0n) throw new ValidationError('amount', 'Offer to buy at least some shares (amount must be above 0).');
+    this.checkOutcomeId(outcome);
+    const host = await this.resolveHost(market, o.host);
+    const me = this.account;
+    const [md, paused] = await Promise.all([this.marketData(host, market), this.read(host, 'paused', [])]);
+    if (paused) throw new ValidationError('host paused', 'Trading is paused on this market host right now: no new buy offers.');
+    if (md.resolved) throw new ValidationError('market resolved', 'This market is resolved. No new buy offers.');
+    await this.checkOutcome(host, market, outcome);
+    await this.checkPairUnit(md);
+    const base = await this.checkMinOrder(md, shares, price, 'buy offer');
+    const rate = BigInt(await this.client.taxes.getTaxRate(market, me));
+    const escrow = base + (base * rate) / 10_000n;
+    const balance = await this.balanceOf(md.usdc, me);
+    if (balance < escrow) {
+      throw new ValidationError('insufficient balance', `Not enough pair asset: the offer locks ${escrow} (the price plus your fee), you hold ${balance} (raw).`);
+    }
+    await this.refusePausedPair(md);
+    const withHeadroom = escrow + (base * ESCROW_HEADROOM_BPS) / 10_000n;
+    await this.ensureAllowance(md.usdc, host.address, withHeadroom > balance ? balance : withHeadroom);
+    const pairOf = await this.pairOf(md);
+    const tx = await this.write(host, 'placeBuyOffer', [market, outcome, shares, price]);
+    const ev = this.events(tx, TrancheMarketAbi, 'BuyOfferCreated', host.address).find((e) => isAddressEqual(e.marketToken, market) && isAddressEqual(e.buyer, me));
+    if (!ev) addMissingEventWarning(tx, host.contract, 'BuyOfferCreated', ['offerId']);
+    return { ...tx, offerId: ev ? ev.offerId : null, amount: shares, pricePerShare: price, escrow: pairOf(ev ? ev.escrow : escrow) };
+  }
+
+  /**
+   * Cancel one of your buy offers and take back what is left of its money, or collect what a finished offer could not
+   * refund. Any time: also while paused and after the result. Refused before sending when the offer is not yours (or
+   * does not exist) or has nothing left ('offerBuyer' / 'nothing to refund').
+   */
+  async cancelBuyOffer(market: Address, offerId: bigint | number, opts: HostOptions | null = {}): Promise<CancelBuyOfferResult> {
+    const o = optsOf(opts, HOST_KEYS);
+    market = toAddress(market, 'market');
+    const id = toUint(offerId, 'offerId');
+    const host = await this.resolveHost(market, o.host);
+    const me = this.account;
+    const offer = await this.readBuyOffer(host, market, id);
+    if (!isAddressEqual(offer.buyer, me)) throw new ValidationError('offerBuyer', `Buy offer ${id} is not yours (or does not exist).`);
+    if (!offer.refundable) throw new ValidationError('nothing to refund', `Buy offer ${id} is closed and has nothing left to return.`);
+    const md = await this.marketData(host, market);
+    const pairOf = await this.pairOf(md);
+    const tx = await this.write(host, 'cancelBuyOffer', [market, id]);
+    const evs = this.events(tx, TrancheMarketAbi, 'BuyOfferClosed', host.address).filter((e) => isAddressEqual(e.marketToken, market) && e.offerId === id);
+    if (!evs.length) addMissingEventWarning(tx, host.contract, 'BuyOfferClosed', ['refund']);
+    return { ...tx, offerId: id, refund: evs.length ? pairOf(evs[evs.length - 1].refund) : null };
+  }
+
+  /**
+   * Every buy offer on a market (ids 0 .. next-1), optionally only active ones, one outcome, or one buyer. Escrows are
+   * raw pair asset. An offer with `refundable` set still holds money its buyer can collect (`cancelBuyOffer`), also
+   * after the result.
+   */
+  async getBuyOffers(market: Address, opts: GetBuyOffersOptions | null = {}): Promise<BuyOffer[]> {
+    const o = optsOf(opts, GET_BUY_OFFERS_KEYS);
+    market = toAddress(market, 'market');
+    const activeOnly = toBool(o.activeOnly ?? undefined, 'activeOnly', false);
+    if (o.outcome != null) this.checkOutcomeId(o.outcome);
+    const buyer = o.buyer == null ? undefined : toAddress(o.buyer, 'buyer');
+    const host = await this.resolveHost(market, o.host);
+    const next = await this.read(host, 'nextBuyOfferId', [market]);
+    const out: BuyOffer[] = [];
+    for (let start = 0n; start < next; start += BigInt(READ_BATCH)) {
+      const end = start + BigInt(READ_BATCH) < next ? start + BigInt(READ_BATCH) : next;
+      const ids: bigint[] = [];
+      for (let id = start; id < end; id++) ids.push(id);
+      const rows = await multicall(this.client, ids.map((id): MulticallRead => ({
+        address: host.address, abi: TrancheMarketAbi, functionName: 'marketBuyOffers', args: [market, id], contract: host.contract,
+      })));
+      ids.forEach((id, i) => out.push(buyOfferOf(host, market, id, rows[i] as BuyOfferRow)));
+    }
+    return out.filter((r) => (!activeOnly || r.active) && (o.outcome == null || r.outcomeId === o.outcome)
+      && (!buyer || isAddressEqual(r.buyer, buyer)));
+  }
+
+  /**
+   * Cancel one of your offers against outcomes (public markets) and take back what is left of its money, or collect
+   * what a finished offer could not refund. Any time: also while paused and after the result. Refused before sending
+   * when the offer is not yours (or does not exist) or has nothing left ('offerBuyer' / 'nothing to refund').
+   * `getClaimables` lists the offers that still hold money.
+   */
+  async cancelAgainstOffer(market: Address, offerId: bigint | number): Promise<CancelAgainstOfferResult> {
+    market = toAddress(market, 'market');
+    const id = toUint(offerId, 'offerId');
+    const host = this.publicHost();
+    const me = this.account;
+    const offer = againstOfferOf(host, market, id, await this.read(host, 'marketBundleOffers', [market, id]) as AgainstOfferRow, 0);
+    if (!isAddressEqual(offer.buyer, me)) throw new ValidationError('offerBuyer', `Offer against ${id} is not yours (or does not exist).`);
+    if (!offer.refundable) throw new ValidationError('nothing to refund', `Offer against ${id} is closed and has nothing left to return.`);
+    const md = await this.marketData(host, market);
+    const pairOf = await this.pairOf(md);
+    const tx = await this.send({ address: host.address, abi: TrancheMarketAbi, functionName: 'cancelBundleOffer', args: [market, id], contract: host.contract });
+    const evs = this.events(tx, TrancheMarketAbi, 'BundleOfferClosed', host.address).filter((e) => isAddressEqual(e.marketToken, market) && e.bundleId === id);
+    if (!evs.length) addMissingEventWarning(tx, host.contract, 'BundleOfferClosed', ['refund']);
+    return { ...tx, offerId: id, refund: evs.length ? pairOf(evs[evs.length - 1].refund) : null };
+  }
+
+  /**
+   * Every offer against outcomes on a public market (ids 0 .. next-1), optionally only active ones or one buyer's.
+   * Escrows are raw pair asset. An offer with `refundable` set still holds money its buyer can collect
+   * (`cancelAgainstOffer`), also after the result. None on a private market.
+   */
+  async getAgainstOffers(market: Address, opts: GetAgainstOffersOptions | null = {}): Promise<AgainstOffer[]> {
+    const o = optsOf(opts, GET_AGAINST_OFFERS_KEYS);
+    market = toAddress(market, 'market');
+    const activeOnly = toBool(o.activeOnly ?? undefined, 'activeOnly', false);
+    const buyer = o.buyer == null ? undefined : toAddress(o.buyer, 'buyer');
+    const host = this.publicHost();
+    const next = await this.read(host, 'nextBundleOfferId', [market]);
+    if (next === 0n) return [];
+    const n = Number(await this.read(host, 'getNumOutcomes', [market]));
+    const out: AgainstOffer[] = [];
+    for (let start = 0n; start < next; start += BigInt(READ_BATCH)) {
+      const end = start + BigInt(READ_BATCH) < next ? start + BigInt(READ_BATCH) : next;
+      const ids: bigint[] = [];
+      for (let id = start; id < end; id++) ids.push(id);
+      const rows = await multicall(this.client, ids.map((id): MulticallRead => ({
+        address: host.address, abi: TrancheMarketAbi, functionName: 'marketBundleOffers', args: [market, id], contract: host.contract,
+      })));
+      ids.forEach((id, i) => out.push(againstOfferOf(host, market, id, rows[i] as AgainstOfferRow, n)));
+    }
+    return out.filter((r) => (!activeOnly || r.active) && (!buyer || isAddressEqual(r.buyer, buyer)));
+  }
+
+  /**
+   * New prices for your sell orders, in one transaction: each `{ orderId, pricePerShare }` (0.001 to 1,000,000 of the
+   * pair asset per share, never 0). The shares stay listed and the orders keep their ids. Refused before sending:
+   * `changes` not a non-empty array of such objects ('changes'), an order twice ('orderIds'), the market resolved
+   * ('market resolved'), an order that is not yours or does not exist ('orderSeller'), and an active market-priced order
+   * (it can't be repriced: cancel it and list it again with a price; 'Price needed'). As on chain, an order of yours that
+   * was filled or cancelled, or whose rest would be worth under one unit of the market's main at its new price, keeps
+   * its old price: the result lists them in `passedOver` (the `OrderRepriced` logs compared with the ids sent). When
+   * every order would be passed over nothing is sent ('nothing to reprice'). Also while the host is paused.
+   */
+  async repriceOrders(market: Address, changes: readonly RepriceChange[], opts: HostOptions | null = {}): Promise<RepriceOrdersResult> {
+    const o = optsOf(opts, HOST_KEYS);
+    market = toAddress(market, 'market');
+    const list: unknown = changes;
+    if (!Array.isArray(list) || list.length === 0) throw new ValidationError('changes', 'Pass at least one { orderId, pricePerShare } change.');
+    const parsed = list.map((c: unknown, i) => {
+      const proto = typeof c === 'object' && c !== null ? Object.getPrototypeOf(c) : undefined;
+      if (typeof c !== 'object' || c === null || Array.isArray(c) || (proto !== Object.prototype && proto !== null)) {
+        throw new ValidationError('changes', `changes[${i}] must be a { orderId, pricePerShare } object.`);
+      }
+      const extra = Object.keys(c).filter((k) => k !== 'orderId' && k !== 'pricePerShare');
+      if (extra.length) throw new ValidationError('changes', `changes[${i}] has unknown keys: ${extra.join(', ')} (it takes orderId and pricePerShare).`);
+      const ch = c as RepriceChange;
+      return { orderId: toUint(ch.orderId, 'orderId'), price: parseBookPrice(ch.pricePerShare, false) };
+    });
+    if (new Set(parsed.map((c) => String(c.orderId))).size !== parsed.length) throw new ValidationError('orderIds', 'An order may appear once per reprice.');
+    const host = await this.resolveHost(market, o.host);
+    const me = this.account;
+    const md = await this.marketData(host, market);
+    if (md.resolved) throw new ValidationError('market resolved', "This market is resolved. Listings can't be changed now.");
+    const [orders, minOrder, info] = await Promise.all([
+      Promise.all(parsed.map((c) => this.readOrder(host, market, c.orderId))),
+      this.minOrderOf(md),
+      this.client.mains.get(md.ecosystem),
+    ]);
+    const expectedSkip = new Map<string, RepricePassedReason>();
+    orders.forEach((ord, i) => {
+      if (!isAddressEqual(ord.seller, me)) throw new ValidationError('orderSeller', `Order ${ord.orderId} is not yours (or does not exist).`);
+      if (!ord.active) {
+        expectedSkip.set(String(ord.orderId), 'inactive');
+        return;
+      }
+      if (ord.isMarketPrice) {
+        throw new ValidationError('Price needed', `Order ${ord.orderId} follows the pool price and can't be repriced: cancel it and list it again with a price.`);
+      }
+      if ((ord.amount * parsed[i].price * info.pairUnit) / (PRICE_ONE * PRICE_ONE) < minOrder) expectedSkip.set(String(ord.orderId), 'order too small');
+    });
+    if (expectedSkip.size === parsed.length) {
+      const why = [...expectedSkip.entries()].map(([id, r]) => `${id}: ${r === 'inactive' ? 'filled or cancelled' : 'worth under one unit of the main at its new price (cancel it)'}`);
+      throw new ValidationError('nothing to reprice', `None of these orders would take a new price (${why.join('; ')}).`);
+    }
+    const tx = await this.write(host, 'repriceOrders', [market, parsed.map((c) => c.orderId), parsed.map((c) => c.price)]);
+    const repriced = this.events(tx, TrancheMarketAbi, 'OrderRepriced', host.address)
+      .filter((e) => isAddressEqual(e.marketToken, market))
+      .map((e) => ({ orderId: e.orderId, pricePerShare: e.pricePerShare }));
+    const done = new Set(repriced.map((r) => String(r.orderId)));
+    const passedOver = parsed.filter((c) => !done.has(String(c.orderId)))
+      .map((c) => ({ orderId: c.orderId, reason: expectedSkip.get(String(c.orderId)) ?? ('changed meanwhile' as const) }));
+    return { ...tx, repriced, passedOver };
   }
 
 
@@ -665,6 +1036,11 @@ export class OrderBookModule extends BaseModule {
       if (!isZeroAddress(md.marketToken)) return h;
     }
     throw new ValidationError('unknown market', `${market} is not a market on either host.`);
+  }
+
+  /** The address book's public host: offers against outcomes live only there. */
+  private publicHost(): Host {
+    return makeHost(this.require(this.client.addresses.tranche, 'TrancheMarket'), 'public');
   }
 
 
@@ -706,42 +1082,58 @@ export class OrderBookModule extends BaseModule {
     if (BigInt(outcome) >= n) throw new ValidationError('outcome', `Outcome ${outcome} is out of range (the market has ${n}).`);
   }
 
-  /** The live share price of an outcome, as a fill uses it (same rounding): pair asset per share, 1e18 scale. */
-  private async currentPrice(host: Host, market: Address, outcome: number, md: MarketData): Promise<bigint> {
-    const [o, pairPrice, info] = await Promise.all([
-      this.read(host, 'getOutcome', [market, outcome]),
-      this.publicClient.readContract({ address: market, abi: FactoryTokenAbi, functionName: 'getPairPrice' }),
-      this.client.mains.get(md.ecosystem),
-    ]);
-    if (md.totalVirtualReserve === 0n || info.pairUnit === 0n) return 0n;
-    return (((o.virtualReserve * PRICE_ONE) / md.totalVirtualReserve) * pairPrice) / info.pairUnit;
+  /**
+   * The book's cap of an outcome now and whether betting on it has closed (`bookCeiling`): the one view the fills, the
+   * sweeps and the sales into buy offers all read. Pair asset per share, 1e18 scale.
+   */
+  private async ceiling(host: Host, market: Address, outcome: number): Promise<BookPrice> {
+    const [price, closed] = await this.read(host, 'bookCeiling', [market, outcome]);
+    return { price, closed };
   }
 
   /**
-   * "Invalid proposed": the public host fills no order while INVALID is the live proposal or has a panel vote in the
-   * current round. The private host has no such stop.
+   * "Invalid proposed": the book fills nothing while it is stopped (`bookOpen` false; on either host: INVALID proposed
+   * or backed by a panel vote, once the caller has checked the pause and the result).
    */
-  private async checkInvalidLive(host: Host, market: Address): Promise<void> {
-    if (host.kind === 'private') return;
-    const resolver = await this.read(host, 'marketResolver', [market]);
-    if (isZeroAddress(resolver)) return;
-    const live = await this.publicClient.readContract({ address: resolver, abi: MarketResolverAbi, functionName: 'invalidLive', args: [market] });
-    if (live) {
+  private async checkBookOpen(host: Host, market: Address): Promise<void> {
+    if (!(await this.read(host, 'bookOpen', [market]))) {
       throw new ValidationError('Invalid proposed', "Listed shares can't be bought while the market might be voided (INVALID is proposed or backed by a vote).");
     }
   }
 
   /**
-   * Does any of a sweep's quoted fills carry a fee (a buyer or seller tax above 0)? The buyer tax comes with the budget
-   * quote; the seller's is read (`getBuyOrderCost` of that fill) only when no fill has a buyer tax.
+   * Does the seller of a fill earn back all of the buyer's `fee` (a set minter on the public host, while their
+   * earn-back lasts)? Then no fee reaches the protocol and its path need not be open. False on the private host.
    */
-  private async fillsCarryFee(host: Host, market: Address, fills: readonly { orderId: bigint; fill: bigint; buyerTax: bigint }[], buyer: Address): Promise<boolean> {
-    if (fills.some((f) => f.buyerTax > 0n)) return true;
-    for (const f of fills) {
-      const q = await this.quoteFill(host, market, f.orderId, f.fill, buyer);
-      if (q.totalCostToBuyer > q.netToSeller) return true;
+  private async earnBackCovers(host: Host, market: Address, seller: Address, fee: bigint): Promise<boolean> {
+    if (host.kind === 'private') return false;
+    const [, , left] = await this.publicClient.readContract({ address: host.address, abi: TrancheMarketAbi, functionName: 'earnBackOf', args: [market, seller] });
+    return left >= fee;
+  }
+
+  /** One unit of the market's main in raw pair asset (its launch pair reserve / 10,000; at least 1): the smallest new order. */
+  private async minOrderOf(md: MarketData): Promise<bigint> {
+    const reserve = await this.publicClient.readContract({ address: md.ecosystem, abi: MainTokenAbi, functionName: 'baseReserve1' });
+    const unit = reserve / 10_000n;
+    return unit === 0n ? 1n : unit;
+  }
+
+  /**
+   * A new listing or buy offer of `shares` at `price` (pair asset per share, 1e18 scale) must be worth at least one unit
+   * of the market's main ('order too small'). Returns its value (raw pair asset).
+   */
+  private async checkMinOrder(md: MarketData, shares: bigint, price: bigint, what: string): Promise<bigint> {
+    const [min, info] = await Promise.all([this.minOrderOf(md), this.client.mains.get(md.ecosystem)]);
+    const value = (shares * price * info.pairUnit) / (PRICE_ONE * PRICE_ONE);
+    if (value < min) {
+      const f = (raw: bigint) => formatUnits(raw, Number(info.pairDecimals));
+      throw new ValidationError('order too small', `A ${what} must be worth at least one unit of the market's main (${f(min)} ${info.pairSymbol}); this one is worth ${f(value)}.`);
     }
-    return false;
+    return value;
+  }
+
+  private async readBuyOffer(host: Host, market: Address, offerId: bigint): Promise<BuyOffer> {
+    return buyOfferOf(host, market, offerId, await this.read(host, 'marketBuyOffers', [market, offerId]) as BuyOfferRow);
   }
 
   /**
@@ -767,14 +1159,20 @@ export class OrderBookModule extends BaseModule {
     }
   }
 
-  /** The first reasonless `fill` rule an order breaks (active, not the buyer's own, priced at or below the live share price), or null. */
-  private fillBlock(order: MarketOrder, buyer: Address, currentPrice: bigint): ValidationError | null {
+  /**
+   * The first reasonless `fill` rule an order breaks (active, not the buyer's own, a price it can fill at now: at or
+   * under the book's cap, and market-priced only while betting on its outcome is open), or null.
+   */
+  private fillBlock(order: MarketOrder, buyer: Address, cap: BookPrice): ValidationError | null {
     if (!order.active) return new ValidationError('orderActive', `Order ${order.orderId} is no longer available.`);
     if (isAddressEqual(order.seller, buyer)) return new ValidationError('ownOrder', `Order ${order.orderId} is your own; you can't buy it.`);
-    if (!order.isMarketPrice && order.pricePerShare > currentPrice) {
+    if (order.isMarketPrice && cap.closed) {
+      return new ValidationError('orderPrice', `Order ${order.orderId} follows the pool price and betting on outcome ${order.outcomeId} has closed: it no longer fills.`);
+    }
+    if (order.isMarketPrice ? cap.price === 0n : order.pricePerShare > cap.price) {
       return new ValidationError(
         'orderPrice',
-        `Order ${order.orderId} asks ${order.price} per share, above the live share price of ${formatUnits(currentPrice, 18)} (pair asset per share): it can't fill now.`,
+        `Order ${order.orderId} asks ${order.isMarketPrice ? 'the pool price' : `${order.price} per share`}, above what a share can be bought at now (the book's cap is ${formatUnits(cap.price, 18)} of the pair asset per share): it can't fill now.`,
       );
     }
     return null;
@@ -833,9 +1231,33 @@ export class OrderBookModule extends BaseModule {
 
 
 type PublicAbi = typeof TrancheMarketAbi;
-type OrderReadFn = 'getMarketData' | 'getNumOutcomes' | 'getOutcome' | 'getUserShares' | 'sharesLockedInOrders'
-  | 'marketOrders' | 'nextOrderId' | 'paused' | 'getBuyOrderCost' | 'getBuyOrderAmountsOut' | 'marketResolver' | 'ecosystems';
-type OrderWriteFn = 'listOrder' | 'cancelOrder' | 'buyOrder' | 'buyOrdersAndContract';
+type OrderReadFn = 'getMarketData' | 'getNumOutcomes' | 'getUserShares' | 'sharesLockedInOrders'
+  | 'marketOrders' | 'nextOrderId' | 'paused' | 'getBuyOrderCost' | 'getBuyOrderAmountsOut' | 'ecosystems' | 'bookCeiling'
+  | 'bookOpen' | 'nextBuyOfferId' | 'marketBuyOffers' | 'nextBundleOfferId' | 'marketBundleOffers';
+type OrderWriteFn = 'listOrder' | 'cancelOrder' | 'buyOrder' | 'buyOrdersAndContract' | 'placeBuyOffer' | 'cancelBuyOffer' | 'repriceOrders';
+
+/** `marketBuyOffers(market, id)` as read: buyer, outcome, active, amount, price, escrow. */
+type BuyOfferRow = readonly [Address, number, boolean, bigint, bigint, bigint];
+/** An offer against outcomes as read: buyer, active, the outcomes it pays on (bit i = outcome i), units, price, escrow. */
+type AgainstOfferRow = readonly [Address, boolean, bigint, bigint, bigint, bigint];
+
+/** An offer against outcomes from its row; `n` outcomes give its outcome list (0: left empty, not needed). */
+function againstOfferOf(host: Host, market: Address, offerId: bigint, r: AgainstOfferRow, n: number): AgainstOffer {
+  const [buyer, active, mask, units, pricePerUnit, escrow] = r;
+  const outcomes = Array.from({ length: n }, (_, i) => i).filter((i) => ((mask >> BigInt(i)) & 1n) === 1n);
+  return {
+    offerId, market, host: host.address, buyer, outcomes, units, pricePerUnit, price: formatUnits(pricePerUnit, 18), active, escrow,
+    refundable: !isZeroAddress(buyer) && (active || escrow > 0n),
+  };
+}
+
+function buyOfferOf(host: Host, market: Address, offerId: bigint, r: BuyOfferRow): BuyOffer {
+  const [buyer, outcomeId, active, amount, pricePerShare, escrow] = r;
+  return {
+    offerId, market, host: host.address, hostKind: host.kind, buyer, outcomeId: Number(outcomeId), amount, pricePerShare,
+    price: formatUnits(pricePerShare, 18), active, escrow, refundable: !isZeroAddress(buyer) && (active || escrow > 0n),
+  };
+}
 type ReadArgs<F extends OrderReadFn> = import('viem').ContractFunctionArgs<PublicAbi, 'view' | 'pure', F>;
 type ReadResult<F extends OrderReadFn> = import('viem').ContractFunctionReturnType<PublicAbi, 'view' | 'pure', F>;
 type WriteArgs<F extends OrderWriteFn> = import('viem').ContractFunctionArgs<PublicAbi, 'nonpayable' | 'payable', F>;
@@ -862,26 +1284,4 @@ function sellerBlocked(orders: readonly MarketOrder[], symbol: string, more?: st
     'sellerBlocked',
     `Order${orders.length > 1 ? 's' : ''} ${ids} can't fill: the seller can't receive ${symbol} right now (the token refuses transfers to that wallet). Pick other orders.${more ? ` Without ${orders.length > 1 ? 'them' : 'it'}: ${more}` : ''}`,
   );
-}
-
-/** Book price (pair asset per share) → 1e18-scaled bigint, validated: 0 (market price) or 0.001 to 1,000,000. */
-function parseBookPrice(v: number | string | bigint): bigint {
-  let raw: bigint;
-  if (typeof v === 'bigint') raw = v;
-  else {
-    const s = trimAscii(String(v));
-    if (!/^\d*\.?\d+$/.test(s)) throw new ValidationError('pricePerShare', `pricePerShare must be a decimal like 0.42 (or a 1e18-scaled bigint), got ${v}.`);
-    try {
-      raw = parseUnits(s, 18);
-    } catch {
-      throw new ValidationError('pricePerShare', `pricePerShare must be a decimal like 0.42, got ${v}.`);
-    }
-  }
-  if (raw !== 0n && (raw < PRICE_MIN || raw > PRICE_MAX)) {
-    throw new ValidationError(
-      'pricePerShare',
-      `Limit price must be 0 (market price) or between 0.001 and 1,000,000 of the pair asset per share, got ${formatUnits(raw, 18)}.`,
-    );
-  }
-  return raw;
 }

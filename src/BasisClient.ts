@@ -915,7 +915,8 @@ export class BasisClient {
 
   /**
    * What `user` (default: the signer) can claim now, read from the chain: holder rewards per token, market redemptions,
-   * Up/Down payouts, vesting claimables, vault rewards (the part `claim` pays) and liquidation leftovers (loans,
+   * money still locked in the user's buy offers and offers against outcomes (`offerRefunds`: nothing refunds an open
+   * offer at the result; cancel it to collect), Up/Down payouts, vesting claimables, vault rewards (the part `claim` pays) and liquidation leftovers (loans,
    * leverage positions, vesting loans awaiting settlement, each with its claim deadline), plus the sum per
    * asset. The market / round lists come from the API: pass them in, or leave one out to fetch it (API key; the signer
    * reading itself with only a session uses the /me routes). Holder-reward tokens come from the API with an API key,

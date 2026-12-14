@@ -248,9 +248,9 @@ export interface TokenOrderFill {
   seller: string;
   shares: RawAmount;
   basePair: RawAmount;
-  /** Fee included. */
+  /** The price plus the buyer's fee (the buyer pays the fee). */
   buyerPaid: RawAmount;
-  /** After the fee. */
+  /** What the seller received: the whole price, plus any part of the buyer's fee the seller earned back. */
   sellerNet: RawAmount;
   main: string | null;
   pairAsset: string | null;

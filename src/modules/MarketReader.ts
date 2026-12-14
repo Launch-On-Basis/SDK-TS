@@ -13,8 +13,13 @@ import { classifyError, isRevertNamed, zeroUnlessRpc } from '../core/revert';
 import { MainRef, pairAmount } from '../core/mains';
 import { optionKeys, optsOf } from '../core/opts';
 import { OUTCOME_INVALID, OUTCOME_UNRESOLVED } from '../core/ranking';
+import { multicall } from '../core/multicall';
 import { Amount, BPS, minWithSlippage, toAddress, toUint } from '../core/units';
+import { MarketResolverAbi } from '../abis';
 import type { MarketStatus } from './MarketsBase';
+
+/** Sets (mint, return, matching) trade on public markets of at most this many outcomes. */
+export const MAX_SET_OUTCOMES = 150;
 
 /** A market host: 'public' (`client.addresses.tranche`), 'private' (`tranchePrivate`) or a host address. */
 export type HostRef = 'public' | 'private' | Address;
@@ -215,7 +220,57 @@ export interface RedeemPlan {
 export interface LiveOutcome extends OutcomeInfo {
   /** Live odds, scaled by 1e18 (0 when the pool is empty). */
   oddsE18: bigint;
+  /**
+   * Betting on this outcome has closed: its own close (or the market's) has passed, a result is proposed, the market is
+   * resolved, or (private) the first panel vote landed. A closed outcome still trades on the order book.
+   */
+  closed: boolean;
+  /**
+   * The highest price a listed share of it can be bought at now, in the book's unit (pair asset per share, 1e18 scale):
+   * the pool's live price while open, 99% of the most one share can be paid once closed. 0 while nothing can fill
+   * (resolved, a possible void, or a closed outcome nobody holds).
+   */
+  ceiling: bigint;
 }
+
+/** A market's two times and each outcome's betting close (`marketReader.getTimes`). Unix seconds. */
+export interface MarketTimesInfo {
+  /** When betting closes; 0 = open-ended. */
+  endTime: bigint;
+  /**
+   * When the result is due, as set at creation: 0 = when betting closes. A value at or before the market's creation
+   * (the canonical 1) means the result can come in any time (`resultAnyTime`).
+   */
+  eventEnd: bigint;
+  /** Each outcome's betting close: its own close, else `endTime` (all 0 on an open-ended market). */
+  optionCloses: bigint[];
+  /** The result can come in any time before the close (the first proposal, or first panel vote, closes betting). */
+  resultAnyTime: boolean;
+  /** From when a result of the whole market may come in: `eventEnd` if set, else `endTime` (0 = any time, open-ended). */
+  resultsFrom: bigint;
+}
+
+/** `potentialPayout`: what the position pays if the outcome finishes first. */
+export interface PotentialPayout {
+  /** Shares of the outcome after the purchase (raw, 18 dec). */
+  sharesAfter: bigint;
+  /** The low end (winner-takes-all: equal to `high`; a podium: the other paid places taken by the biggest outcomes). */
+  low: PayoutQuote;
+  /** The high end (a podium: the other paid places taken by the cheapest outcomes). */
+  high: PayoutQuote;
+}
+
+/** `potentialPayout` options. */
+export interface PotentialPayoutOptions {
+  /** Pair-asset budget of a purchase to price in (raw); 0 or left out = the position as it is. */
+  amount?: bigint | null;
+  /** Sell orders the purchase sweeps first (the rest goes to the pool while betting is open). */
+  orderIds?: readonly (bigint | number)[] | null;
+  /** Whose position; default the signer, else 0x0. */
+  user?: Address | null;
+  host?: HostRef | null;
+}
+const POTENTIAL_PAYOUT_KEYS = optionKeys<PotentialPayoutOptions>({ amount: true, orderIds: true, user: true, host: true });
 
 /**
  * Live state of a market, read from the chain (the fields the API serves from its database or no longer serves).
@@ -260,6 +315,16 @@ export interface MarketLive {
   finalWinnersMask: bigint | null;
   /** Private host: key of the winning ranking (zero when unresolved / INVALID). Null on the public host. */
   finalKey: Hex | null;
+  /** When the result is due (see `MarketTimesInfo.eventEnd`). */
+  eventEnd: bigint;
+  /** Each outcome's betting close (its own, else `endTime`; all 0 when open-ended). */
+  optionCloses: bigint[];
+  /** The result can come in any time before the close. */
+  resultAnyTime: boolean;
+  /** The order book trades now: fills, sales into buy offers (not while paused, resolved, or a void is possible). */
+  bookOpen: boolean;
+  /** Sets (mint, return, matching) trade now: a public, dated market past `endTime`, book open, at most 150 outcomes. */
+  setsOpen: boolean;
 }
 
 /**
@@ -617,7 +682,7 @@ export class MarketReaderModule extends BaseModule {
     const ctx = await this.marketContext(market, host);
     const h = ctx.host;
     const d = ctx.data;
-    const [paused, frozen, outcomes, finalRanking, finalWinnersMask, finalKey, info] = await Promise.all([
+    const [paused, frozen, outcomes, finalRanking, finalWinnersMask, finalKey, info, times, bookOpen, block] = await Promise.all([
       this.publicClient.readContract({ address: h, abi: TrancheMarketAbi, functionName: 'paused' }),
       this.publicClient.readContract({ address: market, abi: FactoryTokenAbi, functionName: 'frozen' }),
       this.getAllOutcomes(h, market),
@@ -629,26 +694,117 @@ export class MarketReaderModule extends BaseModule {
         ? this.publicClient.readContract({ address: h, abi: TrancheMarketPrivateAbi, functionName: 'finalKey', args: [market] })
         : Promise.resolve(null),
       this.client.mains.get(ctx.main),
+      this.timesOf(ctx),
+      this.publicClient.readContract({ address: h, abi: TrancheMarketAbi, functionName: 'bookOpen', args: [market] }),
+      this.publicClient.getBlock(),
     ]);
     const pot = outcomes.reduce((s, o) => s + o.totalCost, d.generalPot);
     const sum = outcomes.reduce((s, o) => s + o.oddsWeight, 0n);
-    const [sizes, potRaw, tokenRaw] = await Promise.all([
+    const [sizes, potRaw, tokenRaw, ceilings] = await Promise.all([
       this.sizesOf(h, ctx.main, outcomes.length, false),
       this.publicClient.readContract({ address: this.reader, abi: TrancheReaderAbi, functionName: 'valueInUsdb', args: [h, market, pot] }),
       this.publicClient.readContract({ address: this.reader, abi: TrancheReaderAbi, functionName: 'valueInUsdb', args: [h, market, 10n ** 18n] }),
+      multicall(this.client, outcomes.map((o) => ({
+        address: h, abi: TrancheMarketAbi, functionName: 'bookCeiling', args: [market, o.outcomeId], contract: 'TrancheMarket' as const,
+      }))) as Promise<(readonly [bigint, boolean])[]>,
     ]);
     const fo = Number(d.finalOutcome);
+    const setsOpen = ctx.kind === 'public' && bookOpen && d.endTime !== 0n && block.timestamp >= d.endTime && outcomes.length <= MAX_SET_OUTCOMES;
     return {
       market, host: h, kind: ctx.kind, main: ctx.main, pairAsset: ctx.pairAsset,
       marketName: d.marketName, creator: d.creator, creationTime: d.creationTime, endTime: d.endTime,
       resolved: d.resolved, status: statusOf(d.resolved, fo), finalOutcome: fo,
       isPrivate: d.isPrivate, paused, frozen,
       numOutcomes: outcomes.length, sizes,
-      outcomes: outcomes.map((o) => ({ ...o, oddsE18: sum === 0n ? 0n : (o.oddsWeight * 10n ** 18n) / sum })),
+      outcomes: outcomes.map((o, i) => ({
+        ...o, oddsE18: sum === 0n ? 0n : (o.oddsWeight * 10n ** 18n) / sum, ceiling: ceilings[i][0], closed: ceilings[i][1],
+      })),
       generalPot: d.generalPot, totalOddsWeight: d.totalOddsWeight,
       pot, potValue: pairAmount(potRaw, info), tokenSellValue: pairAmount(tokenRaw, info),
       finalRanking: finalRanking.map(Number), finalWinnersMask, finalKey,
+      eventEnd: times.eventEnd, optionCloses: times.optionCloses, resultAnyTime: times.resultAnyTime, bookOpen, setsOpen,
     };
+  }
+
+  /**
+   * A market's two times and each outcome's betting close: `endTime` (0 = open-ended), `eventEnd` (when the result is
+   * due; 0 = at the close), `optionCloses` (each outcome's own close, else `endTime`; all 0 when open-ended),
+   * `resultAnyTime` (the result can come in any time before the close: an `eventEnd` at or before the creation) and
+   * `resultsFrom` (`eventEnd` if set, else `endTime`). Host detected when omitted.
+   */
+  async getTimes(market: Address, host?: HostRef | null): Promise<MarketTimesInfo> {
+    market = toAddress(market, 'market');
+    return this.timesOf(await this.marketContext(market, host));
+  }
+
+  /** `getTimes` of a resolved market context. */
+  async timesOf(ctx: MarketContext): Promise<MarketTimesInfo> {
+    const [eventEnd, closes] = await Promise.all([
+      this.publicClient.readContract({ address: ctx.host, abi: TrancheMarketAbi, functionName: 'eventEnd', args: [ctx.market] }),
+      this.publicClient.readContract({ address: ctx.host, abi: TrancheMarketAbi, functionName: 'optionCloses', args: [ctx.market] }),
+    ]);
+    const endTime = ctx.data.endTime;
+    return {
+      endTime,
+      eventEnd,
+      optionCloses: [...closes],
+      resultAnyTime: endTime !== 0n && eventEnd !== 0n && eventEnd <= ctx.data.creationTime,
+      resultsFrom: endTime === 0n ? 0n : eventEnd !== 0n ? eventEnd : endTime,
+    };
+  }
+
+  /**
+   * What `user`'s whole position on `outcome` is paid if it finishes first, after a purchase of `amount` (raw pair asset,
+   * sweeping `orderIds` first, the rest at the pool while betting on it is open; 0 or left out = the position as it is):
+   * `sharesAfter`, and `low` / `high` in market tokens and what they sell for now. Winner-takes-all: low = high. A
+   * podium: a range for first place alone (a tie, or a lower place, pays less). All zero on a resolved or unknown
+   * market. `user` defaults to the signer, else 0x0. Pass a real amount, never a "max".
+   */
+  async potentialPayout(market: Address, outcome: number, opts: PotentialPayoutOptions | null = {}): Promise<PotentialPayout> {
+    const o = optsOf(opts, POTENTIAL_PAYOUT_KEYS);
+    market = toAddress(market, 'market');
+    const pick = this.outcomeArg(outcome);
+    const amount = o.amount == null ? 0n : toUint(o.amount, 'amount');
+    const idsIn: unknown = o.orderIds ?? [];
+    if (!Array.isArray(idsIn)) throw new ValidationError('orderIds', 'orderIds must be an array of order ids.');
+    const ids = idsIn.map((i) => toUint(i as bigint | number, 'orderId'));
+    const who = optAddress(o.user, 'user', this.quoter);
+    const ctx = await this.marketContext(market, o.host);
+    const [[sharesAfter, lowTokens, highTokens, lowPair, highPair], info] = await Promise.all([
+      this.publicClient.readContract({
+        address: this.reader, abi: TrancheReaderAbi, functionName: 'potentialPayout', args: [ctx.host, market, pick, amount, ids, who],
+      }),
+      this.client.mains.get(ctx.main),
+    ]);
+    return {
+      sharesAfter,
+      low: { tokenPayout: lowTokens, pairPayout: pairAmount(lowPair, info) },
+      high: { tokenPayout: highTokens, pairPayout: pairAmount(highPair, info) },
+    };
+  }
+
+  /**
+   * Why betting on `outcome` is closed now, or null when it is open (the host's `buy` order: resolved, its own close or
+   * the market's, a private market's first vote, a live proposal on a public market). Reads the clock, not the book.
+   */
+  async closeReason(ctx: MarketContext, outcome: number): Promise<{ reason: 'market resolved' | 'Betting closed' | 'Outcome proposed'; message: string } | null> {
+    if (ctx.data.resolved) return { reason: 'market resolved', message: `Market ${ctx.market} is resolved: betting is over.` };
+    const [times, block] = await Promise.all([this.timesOf(ctx), this.publicClient.getBlock()]);
+    const close = times.optionCloses[outcome] ?? ctx.data.endTime;
+    if (ctx.data.endTime !== 0n && close !== 0n && block.timestamp + 1n >= close) {
+      return { reason: 'Betting closed', message: `Betting on outcome ${outcome} closed at ${close} (chain time ${block.timestamp}).` };
+    }
+    if (ctx.kind === 'private') {
+      const first = await this.publicClient.readContract({ address: ctx.host, abi: TrancheMarketPrivateAbi, functionName: 'firstVoteTime', args: [ctx.market] });
+      if (first !== 0n) return { reason: 'Betting closed', message: `Voting has started on market ${ctx.market}: betting is closed.` };
+      return null;
+    }
+    const resolver = await this.publicClient.readContract({ address: ctx.host, abi: TrancheMarketAbi, functionName: 'marketResolver', args: [ctx.market] });
+    if (!isZeroAddress(resolver)
+        && (await this.publicClient.readContract({ address: resolver, abi: MarketResolverAbi, functionName: 'hasProposal', args: [ctx.market] }))) {
+      return { reason: 'Outcome proposed', message: `A result has been proposed for market ${ctx.market}: no bets while the proposal is live.` };
+    }
+    return null;
   }
 
   /**
@@ -829,8 +985,12 @@ export class MarketReaderModule extends BaseModule {
       this.minBetOf(ctx),
     ]);
     if (shares === 0n) {
+      const closed = Number.isInteger(p.outcome) ? await this.closeReason(ctx, p.outcome).catch(() => null) : null;
+      if (closed) {
+        throw new ValidationError(closed.reason, `${closed.message} Listed shares of it can still be bought on the order book.`);
+      }
       await this.refusePausedPair(ctx, 'bet');
-      throw new ValidationError('quote', `No shares for this bet (market resolved, outcome ${p.outcome} out of range, or the input does not convert).`);
+      throw new ValidationError('quote', `No shares for this bet (outcome ${p.outcome} out of range, or the input does not convert).`);
     }
 
     const tokens = eq(step1.token, market) ? step1.amount : this.grossOf(netToken, feeBps);
@@ -851,18 +1011,22 @@ export class MarketReaderModule extends BaseModule {
   }
 
   /**
-   * The smallest bet `bettor` can place in `inputToken` (raw input units, 1% margin): the input must convert to at least
-   * `minBet` and clear the precision floor (a smaller bet reverts without a reason).
-   * `bettor` defaults to the signer, else 0x0. Throws 'quote' when the market or the input cannot be priced ('pair not
-   * active' when that is because the market's main is on a paused pair), and 'above cap' when an outside hop on the
-   * input's route cannot take a probe of it right now (its message says when waiting about 12 seconds clears it, or to
-   * send less); an RPC failure of a probe is `BasisRpcError`, never 'quote'.
+   * The smallest bet `bettor` can place in `inputToken` on `outcome` (raw input units, 1% margin): the input must
+   * convert to at least `minBet` and clear the precision floor (a smaller bet reverts without a reason).
+   * `bettor` defaults to the signer, else 0x0. `outcome` (0-255): the outcome the probes are priced on; left out or
+   * null: outcome 0, or when it takes no bets the first outcome still taking bets by the clock. A closed outcome takes no bet: its
+   * close reason is thrown ('Betting closed', 'Outcome proposed', 'market resolved'). Throws 'quote' when the market or
+   * the input cannot be priced ('pair not active' when that is because the market's main is on a paused pair), and
+   * 'above cap' when an outside hop on the input's route cannot take a probe of it right now (its message says when
+   * waiting about 12 seconds clears it, or to send less); an RPC failure of a probe is `BasisRpcError`, never 'quote'.
    */
-  async minBetInput(host: HostRef | null | undefined, market: Address, inputToken: Address, bettor?: Address): Promise<MinBetInput> {
+  async minBetInput(host: HostRef | null | undefined, market: Address, inputToken: Address, bettor?: Address | null, outcome?: number | null): Promise<MinBetInput> {
     market = toAddress(market, 'market');
     inputToken = toAddress(inputToken, 'inputToken');
     const who = optAddress(bettor, 'bettor', this.quoter);
+    if (outcome != null) this.outcomeArg(outcome);
     const ctx = await this.marketContext(market, host);
+    let probeOutcome = outcome ?? 0;
     const [minBet, feeBps] = await Promise.all([this.minBetOf(ctx), this.client.taxes.getTaxRate(market, who)]);
 
     let precisionFloor = 0n;
@@ -885,20 +1049,34 @@ export class MarketReaderModule extends BaseModule {
 
     const tokensFor = async (x: bigint): Promise<bigint> => {
       const s1 = await this.quoteBetInput({ input: inputToken, amount: x, pairAsset: ctx.pairAsset, main: ctx.main, marketToken: market, bettor: who });
-      const { netToken } = await this.quoteShares(ctx.host, market, 0, s1.token, s1.amount, who);
+      const { netToken } = await this.quoteShares(ctx.host, market, probeOutcome, s1.token, s1.amount, who);
       return this.grossOf(netToken, feeBps);
     };
     const { decimals } = await this.client.mains.tokenMeta(inputToken);
     let x = 10n ** BigInt(decimals);
     let got = 0n;
-    for (let i = 0; i < 4 && got === 0n; i++) {
-      got = await tokensFor(x).catch((e: unknown) => {
-        if (e instanceof ValidationError && e.rule === 'above cap') throw e;
-        return zeroUnlessRpc(e, undefined, 'quoteBetInput');
-      });
-      if (got === 0n) x *= 1000n;
+    const probe = async () => {
+      x = 10n ** BigInt(decimals);
+      got = 0n;
+      for (let i = 0; i < 4 && got === 0n; i++) {
+        got = await tokensFor(x).catch((e: unknown) => {
+          if (e instanceof ValidationError && e.rule === 'above cap') throw e;
+          return zeroUnlessRpc(e, undefined, 'quoteBetInput');
+        });
+        if (got === 0n) x *= 1000n;
+      }
+    };
+    await probe();
+    if (got === 0n && outcome == null) {
+      const open = await this.firstOpenOutcome(ctx).catch(() => probeOutcome);
+      if (open !== probeOutcome) {
+        probeOutcome = open;
+        await probe();
+      }
     }
     if (got === 0n) {
+      const closed = await this.closeReason(ctx, probeOutcome).catch(() => null);
+      if (closed) throw new ValidationError(closed.reason, closed.message);
       await this.refusePausedPair(ctx, 'bet');
       throw new ValidationError('quote', `${inputToken} does not convert into market ${market}.`);
     }
@@ -1022,6 +1200,14 @@ export class MarketReaderModule extends BaseModule {
     };
   }
 
+
+  /** The first outcome whose betting close (its own, else endTime) is still ahead of the clock; 0 when none is or open-ended. */
+  private async firstOpenOutcome(ctx: MarketContext): Promise<number> {
+    if (ctx.data.endTime === 0n) return 0;
+    const [times, block] = await Promise.all([this.timesOf(ctx), this.publicClient.getBlock()]);
+    const i = times.optionCloses.findIndex((c) => c === 0n || block.timestamp + 1n < c);
+    return i < 0 ? 0 : i;
+  }
 
   private outcomeArg(o: number): number {
     if (!Number.isInteger(o) || o < 0 || o > 255) throw new ValidationError('outcome', `Outcome ids are 0-255, got ${o}.`);

@@ -21,6 +21,7 @@ import {
   MarketsBase,
   MarketStatus,
   MarketWhitelistResult,
+  SHARED_CREATE_MARKET_KEY_MAP,
 } from './MarketsBase';
 
 /** A voter panel holds the creator plus up to 10 appointed voters. */
@@ -31,10 +32,8 @@ export interface CreatePrivateMarketParams extends CreateMarketParams {
   /** Invite-only bettors; uses the private-event seed floor (see `getMinSeed`). Not bound by the approval. Default false. */
   privateEvent?: boolean;
 }
-const CREATE_PRIVATE_MARKET_KEY_MAP: KeyMap<CreatePrivateMarketParams> = {
-  name: true, symbol: true, outcomes: true, endTime: true, trancheBP: true, main: true, frozen: true, presaleTokens: true,
-  seed: true, description: true, approval: true, privateEvent: true,
-};
+/** The shared create keys plus `privateEvent`; no `optionCloses` (answers never close on their own dates here). */
+const CREATE_PRIVATE_MARKET_KEY_MAP: KeyMap<CreatePrivateMarketParams> = { ...SHARED_CREATE_MARKET_KEY_MAP, privateEvent: true };
 const CREATE_PRIVATE_MARKET_KEYS = optionKeys<CreatePrivateMarketParams>(CREATE_PRIVATE_MARKET_KEY_MAP);
 const CREATE_PRIVATE_MARKET_WITH_METADATA_KEYS = optionKeys<CreatePrivateMarketParams & MarketMetadataOptions>({
   ...CREATE_PRIVATE_MARKET_KEY_MAP, imageUrl: true, imageFile: true, website: true, telegram: true, twitterx: true, outcomeArt: true,
@@ -115,6 +114,10 @@ export interface VoterPanel {
   votingEndsAt: bigint;
   /** The window has run (chain time >= votingEndsAt): `finalize` is open unless the tally needs the creator's tie-break. */
   votingOver: boolean;
+  /** When panel votes open: the results time (`eventEnd` when set, else `endTime`); the creation on an open-ended market. */
+  votesFrom: bigint;
+  /** Panel votes are open now (from `votesFrom` until the market resolves). */
+  votingOpen: boolean;
   resolved: boolean;
   /** Key of the winning ranking (zero when unresolved / INVALID). */
   finalKey: Hex;
@@ -176,6 +179,7 @@ export class PrivateMarketsModule extends MarketsBase {
           marketName: c.name,
           symbol: c.symbol,
           endTime: c.endTime,
+          eventEnd: c.eventEnd,
           optionNames: c.outcomes,
           trancheBP: c.trancheBP,
           maintoken: c.main,
@@ -193,17 +197,17 @@ export class PrivateMarketsModule extends MarketsBase {
   }
 
   /**
-   * As on chain: invite-only markets need the bettor invited (checked first), then a dated market closes at endTime and
-   * an open-ended one at the first vote. A proposal plays no part here: the panel resolves.
+   * As on chain: invite-only markets need the bettor invited (checked first), then a dated market closes at endTime,
+   * and every market (dated ones too) at its first panel vote. A proposal plays no part here: the panel resolves.
    */
   protected async precheckBuyHost(market: Address, md: MarketData, buyer: Address, closed: BuyBlock | null): Promise<BuyBlock | null> {
     const [canBuy, firstVote] = await Promise.all([
       md.isPrivate ? this.canUserBuy(market, buyer) : Promise.resolve(true),
-      md.endTime === 0n ? this.getFirstVoteTime(market) : Promise.resolve(0n),
+      this.getFirstVoteTime(market),
     ]);
     if (!canBuy) return { reason: 'not invited', message: `Market ${market} is invite-only and ${buyer} is not on its buyer list.` };
     if (closed) return closed;
-    if (firstVote !== 0n) return { reason: 'voting started', message: `Voting has started on open-ended market ${market}: betting is closed.` };
+    if (firstVote !== 0n) return { reason: 'voting started', message: `Voting has started on market ${market}: betting is closed (listed shares can still be bought).` };
     return null;
   }
 
@@ -211,7 +215,8 @@ export class PrivateMarketsModule extends MarketsBase {
   /**
    * Cast your ranked vote: `ranking` lists outcomes in finish order (every outcome in a slot below K = the
    * number of payout slices, ties included); `tieMask` bit i ties entry i with entry i-1. An empty ranking votes
-   * INVALID. Voters only, once, after `endTime` (open-ended: any time after creation). Checked first, before any read:
+   * INVALID. Voters only, once, from the market's results time (`eventEnd` when set, else `endTime`; open-ended: any
+   * time after creation). The first vote closes betting, on dated markets too. Checked first, before any read:
    * `ranking` an array ('ranking') of whole numbers 0-255 ('rankingEntry'), and with picks `tieMask` a uint256 bigint
    * ('tieMask'; an empty ranking ignores it).
    */
@@ -229,7 +234,7 @@ export class PrivateMarketsModule extends MarketsBase {
     if (!isVoter) throw new ValidationError('not a voter', `${voter} is not a voter on market ${market}.`);
     if (key !== ZERO_KEY) throw new ValidationError('already voted', `${voter} has already voted on market ${market}.`);
     if (md.resolved) throw new ValidationError('market resolved', `Market ${market} is already resolved.`);
-    const start = md.endTime === 0n ? md.creationTime : md.endTime;
+    const start = await this.votesFrom(market, md);
     if (now < start) {
       throw new ValidationError('voting not open', `Voting opens at ${start} (chain time ${now}).`);
     }
@@ -491,14 +496,22 @@ export class PrivateMarketsModule extends MarketsBase {
     const [voters, firstVoteTime, votingWindow, finalKey, now] = await Promise.all([
       this.getVoters(market), this.getFirstVoteTime(market), this.getVotingWindow(), this.getFinalKey(market), this.chainTime(),
     ]);
-    const keys = await Promise.all(voters.map((v) => this.getVoterKey(market, v)));
+    const [keys, votesFrom] = await Promise.all([Promise.all(voters.map((v) => this.getVoterKey(market, v))), this.votesFrom(market, md)]);
     const panel = voters.map((voter, i) => ({ voter, isCreator: voter.toLowerCase() === md.creator.toLowerCase(), ...keys[i] }));
     const votingEndsAt = firstVoteTime === 0n ? 0n : firstVoteTime + votingWindow;
     return {
       market, creator: md.creator, voters: panel, votedCount: panel.filter((v) => v.voted).length,
       firstVoteTime, votingWindow, votingEndsAt, votingOver: firstVoteTime !== 0n && now >= votingEndsAt,
+      votesFrom, votingOpen: !md.resolved && now >= votesFrom,
       resolved: md.resolved, finalKey,
     };
+  }
+
+  /** When panel votes open on `market`: `eventEnd` when set, else `endTime`; the creation on an open-ended market. */
+  private async votesFrom(market: Address, md: MarketData): Promise<bigint> {
+    if (md.endTime === 0n) return md.creationTime;
+    const eventEnd = await this.publicClient.readContract({ address: this.address, abi: TrancheMarketPrivateAbi, functionName: 'eventEnd', args: [market] });
+    return eventEnd !== 0n ? eventEnd : md.endTime;
   }
 
   /** Minimum voting time in seconds (15 min): finalize opens this long after the first vote. */

@@ -354,6 +354,19 @@ export const MarketResolverAbi = [
   },
   {
     "inputs": [],
+    "name": "HOUSE_WINDOW",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
     "name": "KEY_EARLY",
     "outputs": [
       {
@@ -859,6 +872,25 @@ export const MarketResolverAbi = [
     "inputs": [
       {
         "internalType": "address",
+        "name": "",
+        "type": "address"
+      }
+    ],
+    "name": "invalidHeld",
+    "outputs": [
+      {
+        "internalType": "bool",
+        "name": "",
+        "type": "bool"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
         "name": "marketToken",
         "type": "address"
       }
@@ -1093,6 +1125,19 @@ export const MarketResolverAbi = [
       }
     ],
     "name": "vetoRanked",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "address",
+        "name": "marketToken",
+        "type": "address"
+      }
+    ],
+    "name": "vetoRankedEarly",
     "outputs": [],
     "stateMutability": "nonpayable",
     "type": "function"

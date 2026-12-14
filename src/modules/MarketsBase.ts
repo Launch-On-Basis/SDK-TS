@@ -13,9 +13,12 @@ import { checkDeadline, isAssetPaused, pairAssetPaused, pairAssetPausedMessage, 
 import { type AmountOf, amountOf, optAmount, pairAmountOf } from '../core/amounts';
 import { pairAmount, type MainInfo, type MainRef } from '../core/mains';
 import {
+  canonicalMarketTimes,
+  RESULT_ANY_TIME,
   verifyMarketApproval,
   type MarketApproval,
   type MarketApprovalSigned,
+  type MarketTimes,
   type MarketType,
 } from '../core/marketApproval';
 import { ANY_KEYS, type KeyMap, type OptionKeys, optionKeys, optsOf } from '../core/opts';
@@ -84,7 +87,25 @@ const GATE_LIMITS = {
   maxOutcomeLen: 120,
   minEndAheadS: 60n * 60n + 60n,
   maxEndAheadS: 1825n * 86_400n,
+  /** Above this a time looks like milliseconds (the approval route refuses it). */
+  msThreshold: 100_000_000_000n,
 } as const;
+/**
+ * The gas line of a market whose answers close on their own dates: every answer name costs one unit up to 31
+ * bytes (one more per 32 bytes after that) and an own close two more; 150 answers with own closes fit in one
+ * transaction only with names of 31 bytes or less. The same budget the site's form uses.
+ */
+const OWN_CLOSES_SLOT_BUDGET = 450;
+/** Storage slots of the answer names: one up to 31 bytes, then one more per 32 bytes. The same budget (450) holds a
+ *  market without own closes too: 150 answers of 64 bytes (3 slots each) is the most that fits. */
+function nameSlotsOf(outcomes: readonly string[]): number {
+  return outcomes.reduce((sum, o) => {
+    const bytes = new TextEncoder().encode(o).length;
+    return sum + (bytes <= 31 ? 1 : 1 + Math.ceil(bytes / 32));
+  }, 0);
+}
+/** The message of the D1 rule: a market says when betting closes, or says it is open-ended. Same text in PY. */
+const END_TIME_REQUIRED = "Set endTime (the event's start is best) or pass openEnded: true for an open question.";
 const GATE_SYMBOL = /^[A-Za-z0-9]{1,16}$/;
 
 /** The site's outcome picture ids: a library category, then a picture name. */
@@ -123,12 +144,26 @@ export interface CreateMarketParams {
   /** Outcome labels, 2 to the host's limit (at most 255). Gating on and no `approval` given: at most 150, each at most 120 characters. */
   outcomes: string[];
   /**
-   * Unix seconds; 0 = open-ended, otherwise at least 60 s ahead of chain time. Gating on and no `approval` given: at
-   * least 3660 s and at most 1825 days ahead (the approval route's clock; the later of chain time and this machine's
-   * clock stands in for it).
+   * When betting closes, unix seconds: at least 60 s ahead of chain time. For an event, its start is best. Give exactly
+   * one of `endTime` (above 0) or `openEnded: true`: neither, both, or `endTime: 0` alone is `ValidationError('endTime')`
+   * before any read. Gating on and no `approval` given: at least 3660 s and at most 1825 days ahead (the approval route's
+   * clock; the later of chain time and this machine's clock stands in for it).
    */
-  endTime: number | bigint;
-  /** Payout slices per finishing position in bps: 1-10 entries, not more than the outcomes, each a whole number of at least the outcome count (a number or bigint: strings and booleans are refused), never increasing, sum 10000. Default `[10000]` (winner takes all). */
+  endTime?: number | bigint;
+  /**
+   * A question with no date: betting runs until someone proposes a result (public) or the first panel vote (private).
+   * A real boolean; `true` only without an `endTime` (or with `endTime: 0`). Default false.
+   */
+  openEnded?: boolean;
+  /**
+   * When the result is due, unix seconds. Left out, null or 0 (the default): when betting closes. `RESULT_ANY_TIME` (1):
+   * it can come in any time before the close (the first proposal, or a private market's first vote, closes betting).
+   * A later time: betting closes at `endTime` and the result waits until then (a race: close at the start, result at
+   * the finish). An earlier time: the result may come in from then. Needs a dated market. Sent in the canonical form:
+   * a value equal to `endTime` is sent as 0, a time already past as 1.
+   */
+  eventEnd?: number | bigint | null;
+  /** Payout slices per finishing position in bps: 1-10 entries, fewer than the outcomes, each a whole number of at least the outcome count (a number or bigint: strings and booleans are refused), never increasing, sum 10000. Default `[10000]` (winner takes all). */
   trancheBP?: (number | bigint)[];
   /**
    * Main the market settles through (address or address-book key). Default: the default main. Its pair must be active
@@ -160,10 +195,24 @@ export interface CreateMarketParams {
    */
   approval?: MarketApproval;
 }
+/** `createMarket` on the public host: answers may close on their own dates. */
+export interface CreatePublicMarketParams extends CreateMarketParams {
+  /**
+   * Each answer's own betting close, unix seconds, one per answer: 0 = with the market (at `endTime`). Left out, null or
+   * [] (the default): every answer closes with the market. Only on a dated, winner-takes-all market (`trancheBP`
+   * [10000]) whose result is due when betting closes (`eventEnd` 0); each own close at least 60 s ahead (gating on and no
+   * `approval` given: 3660 s) and before `endTime`; at least one answer closes with the market
+   * (`ValidationError('optionCloses')` otherwise, before any read). An answer's bets stop at its own close and its
+   * result may be proposed from then. Sent in the canonical form: `endTime` entries as 0, a list of only 0s as [].
+   */
+  optionCloses?: (number | bigint)[] | null;
+}
+
 const CREATE_MARKET_KEY_MAP: KeyMap<CreateMarketParams> = {
-  name: true, symbol: true, outcomes: true, endTime: true, trancheBP: true, main: true, frozen: true, presaleTokens: true,
-  seed: true, description: true, approval: true,
+  name: true, symbol: true, outcomes: true, endTime: true, openEnded: true, eventEnd: true, trancheBP: true, main: true,
+  frozen: true, presaleTokens: true, seed: true, description: true, approval: true,
 };
+const CREATE_PUBLIC_MARKET_KEY_MAP: KeyMap<CreatePublicMarketParams> = { ...CREATE_MARKET_KEY_MAP, optionCloses: true };
 
 /**
  * An error `createMarket` / `createMarketWithMetadata` threw after it held a valid approval that it did not use up: the
@@ -192,12 +241,12 @@ function refuseAboveQuote(explicit: bigint | undefined, quoted: bigint, field: s
 const DEAD_APPROVAL_REASONS: readonly string[] = ['Approval expired', 'Approval already used'];
 
 /**
- * A refusal that says the approval itself can no longer be used: it expired, or its signed endTime is too close now
- * (the SDK's own checks), or the host reverted the create with 'Approval expired' / 'Approval already used'. Such an
- * error carries no approval. PY: _dead_approval.
+ * A refusal that says the approval itself can no longer be used: it expired, or a signed time (endTime, an answer's own
+ * close) is too close now (the SDK's own checks), or the host reverted the create with 'Approval expired' / 'Approval
+ * already used'. Such an error carries no approval. PY: _dead_approval.
  */
 function deadApproval(e: unknown): boolean {
-  if (e instanceof ValidationError) return e.rule === 'Approval expired' || e.rule === 'endTime';
+  if (e instanceof ValidationError) return e.rule === 'Approval expired' || e.rule === 'endTime' || e.rule === 'optionCloses';
   return e instanceof BasisContractError && e.reason !== null && DEAD_APPROVAL_REASONS.includes(e.reason);
 }
 
@@ -255,10 +304,12 @@ export interface MarketMetadataOptions {
 const MARKET_METADATA_KEY_MAP: KeyMap<MarketMetadataOptions> = {
   imageUrl: true, imageFile: true, website: true, telegram: true, twitterx: true, outcomeArt: true,
 };
-/** The keys of `createMarket` on the public host (the private host adds `privateEvent`: PrivateMarkets.ts). */
-const CREATE_MARKET_KEYS = optionKeys<CreateMarketParams>(CREATE_MARKET_KEY_MAP);
+/** The keys of `createMarket` on the public host (the private host adds `privateEvent` and has no `optionCloses`: PrivateMarkets.ts). */
+const CREATE_MARKET_KEYS = optionKeys<CreatePublicMarketParams>(CREATE_PUBLIC_MARKET_KEY_MAP);
 /** The keys of `createMarketWithMetadata` on the public host. */
-const CREATE_MARKET_WITH_METADATA_KEYS = optionKeys<CreateMarketParams & MarketMetadataOptions>({ ...CREATE_MARKET_KEY_MAP, ...MARKET_METADATA_KEY_MAP });
+const CREATE_MARKET_WITH_METADATA_KEYS = optionKeys<CreatePublicMarketParams & MarketMetadataOptions>({ ...CREATE_PUBLIC_MARKET_KEY_MAP, ...MARKET_METADATA_KEY_MAP });
+/** The create keys both hosts share (PrivateMarkets builds its own lists from it). */
+export const SHARED_CREATE_MARKET_KEY_MAP = CREATE_MARKET_KEY_MAP;
 
 /** Why an upload after the create failed. The market exists: finish with `retryMarketMetadata`, never create again. */
 export interface MarketUploadError {
@@ -449,6 +500,10 @@ export interface CreateCall {
   symbol: string;
   outcomes: string[];
   endTime: bigint;
+  /** The signed results time (0 = at endTime). */
+  eventEnd: bigint;
+  /** The signed per-answer closes ([] = none; the private host never sends any). */
+  optionCloses: bigint[];
   trancheBP: number[];
   main: Address;
   frozen: boolean;
@@ -532,7 +587,7 @@ export abstract class MarketsBase extends BaseModule {
     const symbol = trimAscii(params.symbol);
     const outcomes = params.outcomes.map((o) => trimAscii(o));
     if (outcomes.some((o) => !o)) throw new ValidationError('outcomes', 'Outcome labels must not be empty.');
-    const endTime = toUint(params.endTime, 'endTime');
+    const endTime = params.endTime == null ? 0n : toUint(params.endTime, 'endTime');
     const trancheIn: unknown = params.trancheBP ?? [10000];
     if (!Array.isArray(trancheIn)) throw new ValidationError('trancheBP', 'trancheBP must be an array of whole numbers of bps.');
     const frozen = toBool(params.frozen ?? undefined, 'frozen', false);
@@ -540,6 +595,7 @@ export abstract class MarketsBase extends BaseModule {
     if (presaleTokens > MAX_PRESALE_TOKENS) {
       throw new ValidationError('presaleTokens', `presaleTokens counts whole tokens and is at most ${MAX_PRESALE_TOKENS}; got ${presaleTokens}.`);
     }
+    let times = createTimes(params as CreatePublicMarketParams, endTime, outcomes, trancheIn.length, this.marketType);
 
     const mainIn = params.main ? mainArg(params.main) : undefined;
     let info: MainInfo;
@@ -571,17 +627,15 @@ export abstract class MarketsBase extends BaseModule {
     if (quoteToken.toLowerCase() !== ecoAsset.toLowerCase()) {
       throw new ValidationError('asset mismatch', `The host registered ${ecoAsset} as ${info.symbol}'s pair asset, but the main pairs with ${quoteToken}.`);
     }
-    const checkEndTime = (t: bigint) => {
-      if (endTime !== 0n && endTime < t + 61n) {
-        throw new ValidationError('endTime', `endTime must be 0 (open-ended) or at least 60 s ahead of the next block (${t + 61n}); got ${endTime}.`);
-      }
-    };
+    const checkEndTime = (t: bigint) => checkTimesAhead(times, t);
     checkEndTime(now);
     const outcomeCap = maxOutcomes < HARD_MAX_OUTCOMES ? maxOutcomes : HARD_MAX_OUTCOMES;
     const trancheBP = this.checkOutcomesAndTranches(outcomes.length, trancheIn, outcomeCap);
+    const wall = BigInt(Math.floor(Date.now() / 1000));
+    const clock = now > wall ? now : wall;
+    if (!params.approval && times.eventEnd > RESULT_ANY_TIME && times.eventEnd <= clock) times = { ...times, eventEnd: RESULT_ANY_TIME };
     if (gating && !params.approval) {
-      const wall = BigInt(Math.floor(Date.now() / 1000));
-      checkGateInputs({ name, symbol, outcomes, description: params.description, endTime }, now > wall ? now : wall);
+      checkGateInputs({ name, symbol, outcomes, description: params.description, endTime, times }, clock);
     }
 
     const sizes = await this.reader.marketSizes(host, main, outcomes.length);
@@ -633,7 +687,7 @@ export abstract class MarketsBase extends BaseModule {
     }
 
     let approval: MarketApproval | null = null;
-    let sent: MarketApprovalSigned = { name, symbol, outcomes };
+    let sent: MarketApprovalSigned = { name, symbol, outcomes, endTime, eventEnd: times.eventEnd, optionCloses: [...times.optionCloses] };
     if (gating) {
       if (isZeroAddress(signer)) {
         throw new ValidationError('Signer unset', `The ${this.marketType} market host cannot check market approvals yet: no market can be created yet.`);
@@ -649,6 +703,8 @@ export abstract class MarketsBase extends BaseModule {
           description: params.description ?? undefined,
           outcomes,
           endTime,
+          eventEnd: times.eventEnd,
+          optionCloses: times.optionCloses,
           main,
           seedAmount: seed,
           privateEvent: this.marketType === 'private' ? privateEvent : undefined,
@@ -665,10 +721,14 @@ export abstract class MarketsBase extends BaseModule {
         approval = { signature: res.signature, deadline: res.deadline, signed: res.signed };
         contentHash = res.contentHash;
       }
-      sent = { name: approval.signed.name, symbol: approval.signed.symbol, outcomes: [...approval.signed.outcomes] };
       if (approval.signed.endTime != null && BigInt(approval.signed.endTime) !== endTime) {
         throw new ValidationError('Invalid approval', `The approval signs endTime ${approval.signed.endTime}, but ${endTime} was requested.`);
       }
+      times = signedTimes(approval.signed, times, clock);
+      sent = {
+        name: approval.signed.name, symbol: approval.signed.symbol, outcomes: [...approval.signed.outcomes],
+        endTime, eventEnd: times.eventEnd, optionCloses: [...times.optionCloses],
+      };
       if (approval.deadline <= now) throw new ValidationError('Approval expired', `The approval expired at ${approval.deadline} (chain time ${now}). Request a new one.`);
       this.checkOutcomesAndTranches(sent.outcomes.length, trancheBP, outcomeCap);
       if (sent.outcomes.length !== outcomes.length) {
@@ -682,6 +742,8 @@ export abstract class MarketsBase extends BaseModule {
         symbol: sent.symbol,
         outcomes: sent.outcomes,
         endTime,
+        eventEnd: times.eventEnd,
+        optionCloses: times.optionCloses,
         deadline: approval.deadline,
         signature: approval.signature,
         expectedSigner: signer,
@@ -708,6 +770,8 @@ export abstract class MarketsBase extends BaseModule {
         symbol: sent.symbol,
         outcomes: sent.outcomes,
         endTime,
+        eventEnd: times.eventEnd,
+        optionCloses: times.optionCloses,
         trancheBP,
         main,
         frozen,
@@ -932,14 +996,14 @@ export abstract class MarketsBase extends BaseModule {
   }
 
   /**
-   * 2..cap outcomes; `bp`: 1-10 entries, at most the outcomes, each a whole number of at least n bps (a JS number or a
-   * bigint; strings, booleans and fractions are refused, nothing is coerced), never increasing, sum 10000. Returns the
+   * 2..cap outcomes; `bp`: 1-10 entries, fewer than the outcomes, each a whole number of at least n bps (a JS number or
+   * a bigint; strings, booleans and fractions are refused, nothing is coerced), never increasing, sum 10000. Returns the
    * slices as numbers.
    */
   protected checkOutcomesAndTranches(n: number, bp: readonly unknown[], cap: bigint): number[] {
     if (n < 2 || BigInt(n) > cap) throw new ValidationError('outcomes', `A market needs 2-${cap} outcomes; got ${n}.`);
     if (bp.length < 1 || bp.length > MAX_TRANCHES) throw new ValidationError('trancheBP', `trancheBP needs 1-${MAX_TRANCHES} entries; got ${bp.length}.`);
-    if (bp.length > n) throw new ValidationError('trancheBP', `trancheBP has ${bp.length} slices but the market has only ${n} outcomes.`);
+    if (bp.length >= n) throw new ValidationError('trancheBP', `trancheBP has ${bp.length} places but the market has ${n} outcomes: it needs fewer places than outcomes.`);
     const out: number[] = [];
     let sum = 0;
     for (let i = 0; i < bp.length; i++) {
@@ -1038,8 +1102,9 @@ export abstract class MarketsBase extends BaseModule {
 
   /**
    * Read-only bet eligibility: the rules `buy` checks before sending, in order. Host paused, market resolved, outcome
-   * range; then on the public host endTime and a live proposal (dated or open-ended), on the private host the invite
-   * list, endTime and the first vote (open-ended); then the frozen whitelist, whether bets can be paid in right now
+   * range; then on the public host the outcome's betting close (its own close, else endTime) and a live proposal
+   * (dated or open-ended), on the private host the invite list, the close and the first panel vote (dated markets
+   * too); then the frozen whitelist, whether bets can be paid in right now
    * ('convert closed') and the market's main is on an active pair ('pair not active'; a bet paid in the market token
    * itself with no fee is not affected), and, for a bet paid in anything but the market token or the main (or with a
    * bet fee), whether the main's trading has opened ('Trading is not enabled') and whether an issuer has paused an
@@ -1061,17 +1126,24 @@ export abstract class MarketsBase extends BaseModule {
   /** The first rule that refuses a bet of `buyer` paying in `input`, or null (the host's rules, then conversion). */
   protected async buyBlock(market: Address, md: MarketData, outcome: number, buyer: Address, input: Address): Promise<BuyBlock | null> {
     const host = this.address;
-    const [paused, n, now, frozen] = await Promise.all([
+    const [paused, n, now, frozen, closes] = await Promise.all([
       this.publicClient.readContract({ address: host, abi: HOST_ABI, functionName: 'paused' }),
       this.getNumOutcomes(market),
       this.chainTime(),
       this.publicClient.readContract({ address: market, abi: FactoryTokenAbi, functionName: 'frozen' }),
+      md.endTime === 0n ? Promise.resolve([] as readonly bigint[]) : this.publicClient.readContract({ address: host, abi: HOST_ABI, functionName: 'optionCloses', args: [market] }),
     ]);
     if (paused) return { reason: 'host paused', message: `The ${this.marketType} market host is paused: no bets.` };
     if (md.resolved) return { reason: 'market resolved', message: `Market ${market} is resolved: betting is over.` };
     if (!Number.isInteger(outcome) || outcome < 0 || outcome >= n) return { reason: 'outcome', message: `outcome must be 0-${n - 1}; got ${outcome}.` };
-    const closed: BuyBlock | null = md.endTime !== 0n && now + 1n >= md.endTime
-      ? { reason: 'Betting closed', message: `Betting closed at ${md.endTime} (chain time ${now}).` }
+    const close = md.endTime === 0n ? 0n : (closes[outcome] || md.endTime);
+    const closed: BuyBlock | null = close !== 0n && now + 1n >= close
+      ? {
+        reason: 'Betting closed',
+        message: close < md.endTime
+          ? `Betting on outcome ${outcome} closed at ${close} (chain time ${now}); listed shares of it can still be bought.`
+          : `Betting closed at ${close} (chain time ${now}); listed shares can still be bought.`,
+      }
       : null;
     const hostBlock = await this.precheckBuyHost(market, md, buyer, closed);
     if (hostBlock) return hostBlock;
@@ -1414,7 +1486,7 @@ function checkMarketText(name: unknown, symbol: unknown, outcomes: unknown, requ
  * The approval request's input rules, on the strings as the API trims them (its own `trim()`), with `now` its clock
  * (unix seconds). Only checked when an approval is requested.
  */
-function checkGateInputs(p: { name: string; symbol: string; outcomes: readonly string[]; description?: unknown; endTime: bigint }, now: bigint): void {
+function checkGateInputs(p: { name: string; symbol: string; outcomes: readonly string[]; description?: unknown; endTime: bigint; times: MarketTimes }, now: bigint): void {
   const L = GATE_LIMITS;
   const name = p.name.trim();
   if (!name || name.length > L.maxName) {
@@ -1442,6 +1514,95 @@ function checkGateInputs(p: { name: string; symbol: string; outcomes: readonly s
   if (p.endTime > now + L.maxEndAheadS) {
     throw new ValidationError('endTime', `The market approval needs endTime within 1825 days (${now + L.maxEndAheadS}); got ${p.endTime}.`);
   }
+  const ev = p.times.eventEnd;
+  if (ev > L.msThreshold) throw new ValidationError('eventEnd', `eventEnd looks like milliseconds (${ev}): send unix seconds.`);
+  if (ev > now + L.maxEndAheadS) {
+    throw new ValidationError('eventEnd', `The market approval needs eventEnd within 1825 days (${now + L.maxEndAheadS}); got ${ev}.`);
+  }
+  for (const c of p.times.optionCloses) {
+    if (c === 0n) continue;
+    if (c < now + L.minEndAheadS) {
+      throw new ValidationError('optionCloses', `The market approval needs every own close 0 (with the market) or at least ${L.minEndAheadS} s ahead (${now + L.minEndAheadS}); got ${c}.`);
+    }
+  }
+}
+
+/**
+ * The times of a create, before any read, in the canonical form (`canonicalMarketTimes`): exactly one of `endTime`
+ * (above 0) or `openEnded: true` ('endTime'); a results time only on a dated market ('eventEnd'); per-answer closes
+ * only on a dated, winner-takes-all market whose result is due at the close, one per answer, each before `endTime`,
+ * at least one with the market, and within the gas line ('optionCloses'). The clock rules: `checkTimesAhead`. Same
+ * rules and messages in PY.
+ */
+function createTimes(p: CreatePublicMarketParams, endTime: bigint, outcomes: readonly string[], trancheCount: number, marketType: MarketType): MarketTimes {
+  const openEnded = toBool(p.openEnded ?? undefined, 'openEnded', false);
+  if (openEnded && endTime !== 0n) {
+    throw new ValidationError('endTime', `Give endTime or openEnded: true, not both: ${END_TIME_REQUIRED}`);
+  }
+  if (!openEnded && endTime === 0n) throw new ValidationError('endTime', END_TIME_REQUIRED);
+  const t = canonicalMarketTimes(endTime, p.eventEnd ?? null, marketType === 'public' ? (p.optionCloses ?? null) : null, marketType);
+  if (t.eventEnd !== 0n && endTime === 0n) {
+    throw new ValidationError('eventEnd', 'eventEnd needs a dated market: an open-ended market takes its result any time already (leave eventEnd out, or set endTime).');
+  }
+  const closes = t.optionCloses;
+  const n = outcomes.length;
+  if (closes.length === 0) {
+    if (nameSlotsOf(outcomes) > OWN_CLOSES_SLOT_BUDGET) {
+      throw new ValidationError('outcomes', `${n} answers with these names do not fit in one transaction: shorten them (64 bytes or less each at 150 answers).`);
+    }
+    return t;
+  }
+  if (endTime === 0n) throw new ValidationError('optionCloses', 'Answers can close on their own dates only on a dated market (set endTime).');
+  if (t.eventEnd !== 0n) throw new ValidationError('optionCloses', 'Answers can close on their own dates only when the result is due at the close (eventEnd 0).');
+  if (trancheCount !== 1) throw new ValidationError('optionCloses', 'Answers can close on their own dates only on a winner-takes-all market (trancheBP [10000]).');
+  if (closes.length !== n) throw new ValidationError('optionCloses', `optionCloses needs one value per answer (${n}), or none; got ${closes.length}.`);
+  closes.forEach((c, i) => {
+    if (c >= endTime) throw new ValidationError('optionCloses', `optionCloses[${i}] (${c}) is after endTime (${endTime}): an answer's own close must be before it (0 = with the market).`);
+  });
+  if (!closes.includes(0n)) {
+    throw new ValidationError('optionCloses', 'At least one answer must close with the market (0, at endTime).');
+  }
+  if (nameSlotsOf(outcomes) + 2 * n > OWN_CLOSES_SLOT_BUDGET) {
+    throw new ValidationError('optionCloses', `${n} answers that close on their own dates do not fit in one transaction with these answer names: shorten them (31 bytes or less each at 150 answers) or drop the own closes.`);
+  }
+  return t;
+}
+
+/** The clock rules of a create's times at chain time `t`: endTime and every own close at least 60 s ahead of the next block. */
+function checkTimesAhead(times: MarketTimes, t: bigint): void {
+  if (times.endTime !== 0n && times.endTime < t + 61n) {
+    throw new ValidationError('endTime', `endTime must be at least 60 s ahead of the next block (${t + 61n}); got ${times.endTime}.`);
+  }
+  times.optionCloses.forEach((c, i) => {
+    if (c !== 0n && c < t + 61n) {
+      throw new ValidationError('optionCloses', `optionCloses[${i}] must be 0 (with the market) or at least 60 s ahead of the next block (${t + 61n}); got ${c}.`);
+    }
+  });
+}
+
+/**
+ * The times an approval signs, which go on chain: each must equal the one asked for (`asked`, canonical), or the
+ * approval is for another market ('Invalid approval'). A field the approval does not echo keeps the asked value (the
+ * local hash check then proves it). `clock`: now, in unix seconds.
+ */
+function signedTimes(signed: MarketApprovalSigned, asked: MarketTimes, clock: bigint): MarketTimes {
+  let eventEnd = asked.eventEnd;
+  if (signed.eventEnd != null) {
+    const ev = BigInt(signed.eventEnd);
+    if (ev !== asked.eventEnd && !(ev === RESULT_ANY_TIME && asked.eventEnd > RESULT_ANY_TIME && asked.eventEnd <= clock)) {
+      throw new ValidationError('Invalid approval', `The approval signs eventEnd ${ev}, but ${asked.eventEnd} was requested.`);
+    }
+    eventEnd = ev;
+  }
+  let optionCloses = asked.optionCloses;
+  if (signed.optionCloses != null) {
+    const got = signed.optionCloses.map((c) => BigInt(c));
+    if (got.length !== asked.optionCloses.length || got.some((c, i) => c !== asked.optionCloses[i])) {
+      throw new ValidationError('Invalid approval', `The approval signs optionCloses [${got.join(', ')}], but [${asked.optionCloses.join(', ')}] was requested.`);
+    }
+    optionCloses = got;
+  }
+  return { endTime: asked.endTime, eventEnd, optionCloses };
 }
 
 /**

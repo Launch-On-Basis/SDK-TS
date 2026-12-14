@@ -1706,9 +1706,9 @@ interface TokenOrderFill {
     seller: string;
     shares: RawAmount;
     basePair: RawAmount;
-    /** Fee included. */
+    /** The price plus the buyer's fee (the buyer pays the fee). */
     buyerPaid: RawAmount;
-    /** After the fee. */
+    /** What the seller received: the whole price, plus any part of the buyer's fee the seller earned back. */
     sellerNet: RawAmount;
     main: string | null;
     pairAsset: string | null;
@@ -2073,6 +2073,12 @@ declare class TokensApi extends ApiCore {
     getTokenHistory(address: string, options?: TokenHistoryQuery): Promise<TokenHistory>;
 }
 
+/**
+ * `eventEnd` for "the result can come in any time" (before betting closes: the first proposal, or a private market's
+ * first vote, closes betting). One fixed value, so a retry of the same market is the same signed content. PY:
+ * RESULT_ANY_TIME.
+ */
+declare const RESULT_ANY_TIME = 1n;
 /** EIP-712 domain name/version of both market hosts; `verifyingContract` is the host, so each host needs its own signature. */
 declare const MARKET_APPROVAL_DOMAIN: {
     readonly name: "BASIS Markets";
@@ -2092,13 +2098,17 @@ declare const MARKET_APPROVAL_TYPES: {
 };
 /** Which host an approval is for: `public` (settled by the resolver) or `private` (settled by the creator's panel). */
 type MarketType = 'public' | 'private';
-/** The exact strings BASIS signed. Submit them to `createMarket` unchanged. */
+/** The exact values BASIS signed. Submit them to `createMarket` unchanged. */
 interface MarketApprovalSigned {
     name: string;
     symbol: string;
     outcomes: string[];
-    /** The market's close time, unix seconds (0 = open-ended): part of what is signed. */
+    /** When betting closes, unix seconds (0 = open-ended): part of what is signed. */
     endTime?: number | bigint;
+    /** When the result is due, unix seconds (0 = when betting closes; 1 = any time): part of what is signed. */
+    eventEnd?: number | bigint;
+    /** Each answer's own betting close ([] = none; 0 = with the market): part of what is signed (public markets). */
+    optionCloses?: (number | bigint)[];
 }
 /** An approval ready for `createMarket`: signature, deadline (unix seconds) and the signed strings. */
 interface MarketApproval {
@@ -2113,8 +2123,18 @@ interface ApproveMarketParams {
     symbol: string;
     description?: string;
     outcomes: string[];
-    /** The market's close time, unix seconds (0 = open-ended): the signature covers it. */
+    /** When betting closes, unix seconds (0 = open-ended): the signature covers it. */
     endTime?: number | bigint;
+    /**
+     * When the result is due, unix seconds: 0 (the default) = when betting closes, `RESULT_ANY_TIME` (1) = it can come in
+     * any time before the close, a later time = from then. Needs a dated market. The signature covers it.
+     */
+    eventEnd?: number | bigint;
+    /**
+     * Public markets: each answer's own betting close, one per answer (0 = with the market), or [] (the default) when no
+     * answer closes early. Private markets send []. The signature covers it.
+     */
+    optionCloses?: (number | bigint)[];
     /** Optional, not part of the review: lets the route check the seed rule before spending a screening. */
     main?: Address;
     /** Raw pair-asset seed (optional, with `main`): a whole number (bigint, or a safe-integer number). */
@@ -2154,13 +2174,37 @@ interface MarketApprovalRejected {
 /** `approveMarket`'s answer. A route error (400/401/413/429/500/503) throws BasisApiError with its `code` instead. */
 type MarketApprovalResponse = MarketApprovalGranted | MarketApprovalRejected;
 /**
- * The approval's `contentHash` of a market, as the host computes it.
+ * The approval's `contentHash` of a market, as the host computes it:
+ * `content5 = keccak256(abi.encode(keccak(name), keccak(symbol), keccak(concat(keccak(option_i))), endTime, eventEnd))`,
+ * and with per-answer closes (public host) `keccak256(abi.encode(content5, keccak256(abi.encodePacked(optionCloses))))`.
+ * The private host always signs `content5` (pass no `optionCloses`, or []).
+ * The values are hashed exactly as given: `0` and `endTime` in `optionCloses` (or `eventEnd` equal to `endTime`) mean the
+ * same market on chain but hash differently. `createMarket` and `approveMarket` send the one canonical form
+ * (`canonicalMarketTimes`).
  * `name` and `symbol` must be strings and `outcomes` an array of strings (anything else is `ValidationError` 'name' /
  * 'symbol' / 'outcomes', never converted to text). They are hashed as UTF-8, so each must be well-formed text: a lone
- * surrogate is refused with the same rules (`checkText`; it would hash as U+FFFD, PY cannot encode it). `endTime` left
- * out or null: 0. Same rules and messages in PY.
+ * surrogate is refused with the same rules (`checkText`; it would hash as U+FFFD, PY cannot encode it). The times are
+ * whole numbers of seconds (`ValidationError` 'endTime' / 'eventEnd' / 'optionCloses'); left out or null: 0 / []. Same
+ * rules and messages in PY.
  */
-declare function marketContentHash(name: string, symbol: string, outcomes: readonly string[], endTime?: bigint | null): Hex;
+declare function marketContentHash(name: string, symbol: string, outcomes: readonly string[], endTime?: bigint | number | null, eventEnd?: bigint | number | null, optionCloses?: readonly (bigint | number)[] | null): Hex;
+/** A market's two times and per-answer closes, in the one canonical form the hosts and the approval signer use. */
+interface MarketTimes {
+    /** When betting closes; 0 = open-ended. */
+    endTime: bigint;
+    /** When the result is due: 0 = when betting closes; `RESULT_ANY_TIME` (1) = any time; a later time = from then. */
+    eventEnd: bigint;
+    /** [] when no answer closes early; else one per answer, 0 = with the market (never `endTime` itself). */
+    optionCloses: bigint[];
+}
+/**
+ * The canonical form of a market's times (the signed hash is over the values as sent, so one market must have one
+ * spelling): `eventEnd` equal to `endTime` becomes 0; `optionCloses` entries equal to `endTime` become 0, and a list of
+ * only 0s becomes []. A private market takes no per-answer closes (a list with one is `ValidationError('optionCloses')`).
+ * Nothing else is changed or checked here (an `eventEnd` on an open-ended market is the create's refusal). Whole numbers
+ * only (`ValidationError` 'endTime' / 'eventEnd' / 'optionCloses'). Same rules in PY (`canonical_market_times`).
+ */
+declare function canonicalMarketTimes(endTime: bigint | number, eventEnd: bigint | number | null | undefined, optionCloses: readonly (bigint | number)[] | null | undefined, marketType?: MarketType): MarketTimes;
 interface VerifyMarketApprovalParams {
     /** The market host the approval is for (EIP-712 `verifyingContract`). */
     host: Address;
@@ -2170,8 +2214,12 @@ interface VerifyMarketApprovalParams {
     name: string;
     symbol: string;
     outcomes: readonly string[];
-    /** The market's close time sent to `createMarket` (default 0, open-ended; null too). */
-    endTime?: bigint | null;
+    /** When betting closes, as sent to `createMarket` (default 0, open-ended; null too). */
+    endTime?: bigint | number | null;
+    /** When the result is due, as sent to `createMarket` (default 0, at the close; null too). */
+    eventEnd?: bigint | number | null;
+    /** Each answer's own close, as sent to `createMarket` (default [], none; null too). The private host takes none. */
+    optionCloses?: readonly (bigint | number)[] | null;
     deadline: bigint;
     signature: Hex;
     /** The signer the host accepts (read it from the host). The recovered signer must equal it. */
@@ -2181,7 +2229,8 @@ interface VerifyMarketApprovalParams {
 }
 /**
  * Check a market approval locally, the way the host will: a well-formed EIP-712 signature by `expectedSigner`, for
- * this host, creator, market strings and deadline.
+ * this host, creator, market strings, times (`endTime`, `eventEnd`, `optionCloses`, hashed as given: pass the values
+ * that go on chain) and deadline.
  * Returns the recovered signer; throws `ValidationError` on any mismatch (a string that is not well-formed text: rule
  * 'name' / 'symbol' / 'outcomes', as `marketContentHash`). Does not check expiry or single use.
  * `host`, `creator` and `expectedSigner` are strict addresses (`toAddress`: a wrong checksum is refused, rule = the field).
@@ -2468,9 +2517,10 @@ interface Order {
     fillable: boolean;
     /**
      * Why an ACTIVE order cannot fill now: `resolved` (the market), `above_price` (priced above the live book price),
-     * `paused` (its host), `invalid_proposed` (public host: INVALID is proposed or backed by a vote); null otherwise.
+     * `paused` (its host), `invalid_proposed` (INVALID is proposed or backed by a vote), `market_priced_closed` (follows
+     * the live price and betting on its answer has closed: cancel it or list it again with a price); null otherwise.
      */
-    unfillableReason?: 'resolved' | 'above_price' | 'paused' | 'invalid_proposed' | null;
+    unfillableReason?: 'resolved' | 'above_price' | 'paused' | 'invalid_proposed' | 'market_priced_closed' | null;
     main: string | null;
     /** The unit a fill costs. */
     pairAsset: string | null;
@@ -2510,6 +2560,35 @@ interface MarketOrderBook {
     paused: boolean;
     /** Public host: INVALID is proposed or backed by a vote, so no listing fills until that is settled (left out of `levels`). */
     invalidProposed?: boolean;
+    /** Waiting bids grouped by outcome and price, highest price first per outcome. */
+    buyOffers?: {
+        outcomeId: number;
+        host: string;
+        /** Whole pair-asset units per share x 1e18: what a seller receives per share. */
+        pricePerShare: E18;
+        /** Shares still wanted at this price. */
+        amount: RawAmount;
+        offers: number;
+        /** Oldest first. */
+        offerIds: number[];
+    }[];
+    /** Bets against grouped by the answers they pay on and price. */
+    againstOffers?: {
+        host: string;
+        /** The answer bet against; null when the offers leave out more than one answer. */
+        against: number | null;
+        /** The answers they pay on. */
+        outcomes: number[];
+        /** Whole pair-asset units per unit of payout x 1e18. */
+        price: E18;
+        /** Payout still wanted at this price (18 decimals). */
+        units: RawAmount;
+        offers: number;
+        /** Oldest first. */
+        bundleIds: number[];
+    }[];
+    /** More than 2,000 offers: the rest are left out (filter by `outcomeId`). */
+    offersTruncated?: boolean;
     note: string;
 }
 interface MarketOrdersParams extends PageParams {
@@ -2581,9 +2660,14 @@ interface MarketResolution {
         disputeHouse?: RawAmount | null;
         veto: RawAmount | null;
     } | null;
+    /**
+     * When a proposal is accepted (unix s): `house` = BASIS house wallets, 0 = any result at any time on a dated market,
+     * so a market can have a live proposal before its close; `public` = every other wallet, from the results time (after
+     * the house window once betting has closed). Both 0 on an open-ended market. null once a proposal stands.
+     */
     canProposeAt: {
-        creator: number;
-        others: number;
+        house: number;
+        public: number;
     } | null;
     proposal: {
         proposer: string;
@@ -2706,7 +2790,7 @@ interface WalletMarket {
         usdE18: UsdE18;
         usdSource: UsdSource;
     } | null;
-    /** Book sales, net of fees. */
+    /** What the wallet received from book sales (the buyer pays the fee: a sale pays the whole price). */
     soldPair: RawAmount | null;
     redeemed: RawAmount;
     sharesSource: 'index' | 'live' | null;
@@ -3000,10 +3084,16 @@ declare class MarketsApi extends ApiCore {
      * `retryAfter` seconds (`retryAfterMs` in the body). This wrapper does not retry.
      * Each approval is single-use; rate limits apply per wallet and per day.
      *
-     * `endTime` (unix seconds, 0 = open-ended, the default) is always sent: the route requires it and signs it into
-     * `contentHash`, so it must equal the `endTime` given to `createMarket`. The answer's `signed` carries it. It must
-     * be a whole number (ValidationError('endTime') otherwise), and `outcomes` an array (ValidationError('outcomes')),
-     * both before any request. `seedAmount` (raw pair-asset units) and `privateEvent` go only with `main`; when given
+     * `endTime` (unix seconds, 0 = open-ended, the default), `eventEnd` (when the result is due: 0 = at the close, the
+     * default; `RESULT_ANY_TIME` (1) = any time) and `optionCloses` (each answer's own close, public markets only; [] =
+     * none, the default) are always sent: the route requires them and signs them into `contentHash`, so they must equal
+     * what `createMarket` sends (it sends the signed values). They go in the one canonical form: an `eventEnd` equal to
+     * `endTime` as 0, one already past (this machine's clock) as 1; `optionCloses` entries equal to `endTime` as 0, a
+     * list of only 0s as []. An `eventEnd` without an `endTime` is ValidationError('eventEnd'); per-answer closes on a
+     * private market, or without an `endTime`, ValidationError('optionCloses'). The answer's `signed` carries the three:
+     * an echo that differs from what was sent is ValidationError('Invalid approval'); a field it does not echo is the sent
+     * value. Each must be a whole number (ValidationError('endTime' / 'eventEnd' / 'optionCloses') otherwise), and
+     * `outcomes` an array (ValidationError('outcomes')), all before any request. `seedAmount` (raw pair-asset units) and `privateEvent` go only with `main`; when given
      * they are checked before any request either way: `seedAmount` a whole number (ValidationError('seedAmount')),
      * `privateEvent` true or false (ValidationError('privateEvent')). null is absent, as None in PY (`description` too).
      * `name`, `symbol` and every outcome are signed into `contentHash`, so each must be well-formed text (no lone
@@ -11559,6 +11649,16 @@ declare const MarketResolverAbi: readonly [{
     readonly type: "function";
 }, {
     readonly inputs: readonly [];
+    readonly name: "HOUSE_WINDOW";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [];
     readonly name: "KEY_EARLY";
     readonly outputs: readonly [{
         readonly internalType: "bytes32";
@@ -11942,6 +12042,20 @@ declare const MarketResolverAbi: readonly [{
 }, {
     readonly inputs: readonly [{
         readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "invalidHeld";
+    readonly outputs: readonly [{
+        readonly internalType: "bool";
+        readonly name: "";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
         readonly name: "marketToken";
         readonly type: "address";
     }];
@@ -12120,6 +12234,16 @@ declare const MarketResolverAbi: readonly [{
         readonly type: "uint256";
     }];
     readonly name: "vetoRanked";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }];
+    readonly name: "vetoRankedEarly";
     readonly outputs: readonly [];
     readonly stateMutability: "nonpayable";
     readonly type: "function";
@@ -14512,6 +14636,86 @@ declare const TrancheMarketAbi: readonly [{
         readonly type: "address";
     }, {
         readonly indexed: true;
+        readonly internalType: "uint256";
+        readonly name: "bundleId";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "refund";
+        readonly type: "uint256";
+    }];
+    readonly name: "BundleOfferClosed";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "uint256";
+        readonly name: "offerId";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "refund";
+        readonly type: "uint256";
+    }];
+    readonly name: "BuyOfferClosed";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "uint256";
+        readonly name: "offerId";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "buyer";
+        readonly type: "address";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "amount";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "pricePerShare";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "escrow";
+        readonly type: "uint256";
+    }];
+    readonly name: "BuyOfferCreated";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
         readonly internalType: "address";
         readonly name: "creator";
         readonly type: "address";
@@ -14672,6 +14876,156 @@ declare const TrancheMarketAbi: readonly [{
         readonly type: "address";
     }, {
         readonly indexed: true;
+        readonly internalType: "uint256";
+        readonly name: "orderId";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "pricePerShare";
+        readonly type: "uint256";
+    }];
+    readonly name: "OrderRepriced";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "matcher";
+        readonly type: "address";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "fraction";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "pairIn";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "tokensIn";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "cost";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "surplus";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256[]";
+        readonly name: "shares";
+        readonly type: "uint256[]";
+    }];
+    readonly name: "SetMatched";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "user";
+        readonly type: "address";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "fraction";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "tokens";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "fee";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "pairFee";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256[]";
+        readonly name: "shares";
+        readonly type: "uint256[]";
+    }];
+    readonly name: "SetMinted";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "user";
+        readonly type: "address";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "fraction";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "tokens";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "fee";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "waived";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "pairOut";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256[]";
+        readonly name: "shares";
+        readonly type: "uint256[]";
+    }];
+    readonly name: "SetReturned";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
         readonly internalType: "address";
         readonly name: "user";
         readonly type: "address";
@@ -14750,6 +15104,551 @@ declare const TrancheMarketAbi: readonly [{
         readonly internalType: "uint256";
         readonly name: "";
         readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly components: readonly [{
+            readonly internalType: "string";
+            readonly name: "marketName";
+            readonly type: "string";
+        }, {
+            readonly internalType: "string";
+            readonly name: "symbol";
+            readonly type: "string";
+        }, {
+            readonly internalType: "uint256";
+            readonly name: "endTime";
+            readonly type: "uint256";
+        }, {
+            readonly internalType: "uint256";
+            readonly name: "eventEnd";
+            readonly type: "uint256";
+        }, {
+            readonly internalType: "uint256[]";
+            readonly name: "optionCloses";
+            readonly type: "uint256[]";
+        }, {
+            readonly internalType: "string[]";
+            readonly name: "optionNames";
+            readonly type: "string[]";
+        }, {
+            readonly internalType: "uint16[]";
+            readonly name: "trancheBP";
+            readonly type: "uint16[]";
+        }, {
+            readonly internalType: "address";
+            readonly name: "maintoken";
+            readonly type: "address";
+        }, {
+            readonly internalType: "bool";
+            readonly name: "frozen";
+            readonly type: "bool";
+        }, {
+            readonly internalType: "uint256";
+            readonly name: "bonding";
+            readonly type: "uint256";
+        }, {
+            readonly internalType: "uint256";
+            readonly name: "seedAmount";
+            readonly type: "uint256";
+        }];
+        readonly internalType: "struct ATrancheMarket.CreateParams";
+        readonly name: "p";
+        readonly type: "tuple";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "deadline";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "bytes";
+        readonly name: "approvalSignature";
+        readonly type: "bytes";
+    }];
+    readonly name: "createMarket";
+    readonly outputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }];
+    readonly stateMutability: "payable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }];
+    readonly name: "disableFreeze";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "ecosystems";
+    readonly outputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "factory";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "swap";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "usdc";
+        readonly type: "address";
+    }, {
+        readonly internalType: "bool";
+        readonly name: "active";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "eventEnd";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "finalTieMask";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }];
+    readonly name: "finalWinnersMask";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [];
+    readonly name: "gatingEnabled";
+    readonly outputs: readonly [{
+        readonly internalType: "bool";
+        readonly name: "";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "n";
+        readonly type: "uint256";
+    }];
+    readonly name: "getInitialReserves";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "perOutcome";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "totalReserve";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8[]";
+        readonly name: "ranking";
+        readonly type: "uint8[]";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "tieMask";
+        readonly type: "uint256";
+    }];
+    readonly name: "isValidRanking";
+    readonly outputs: readonly [{
+        readonly internalType: "bool";
+        readonly name: "";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly name: "marketBundleOffers";
+    readonly outputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "buyer";
+        readonly type: "address";
+    }, {
+        readonly internalType: "bool";
+        readonly name: "active";
+        readonly type: "bool";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "mask";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "units";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "price";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "escrow";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly name: "marketBuyOffers";
+    readonly outputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "buyer";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly internalType: "bool";
+        readonly name: "active";
+        readonly type: "bool";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "amount";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "pricePerShare";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "escrow";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly name: "marketOrders";
+    readonly outputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "seller";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "amount";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "totalAmount";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "pricePerShare";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "bool";
+        readonly name: "active";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "marketResolver";
+    readonly outputs: readonly [{
+        readonly internalType: "contract IMarketResolver";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [];
+    readonly name: "minSeed";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [];
+    readonly name: "moderatorSigner";
+    readonly outputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "nextBundleOfferId";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "nextBuyOfferId";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "nextOrderId";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "optionClosesSet";
+    readonly outputs: readonly [{
+        readonly internalType: "bool";
+        readonly name: "";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [];
+    readonly name: "paused";
+    readonly outputs: readonly [{
+        readonly internalType: "bool";
+        readonly name: "";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "pendingPayout";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "wallet";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }];
+    readonly name: "removeWhitelist";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "resolvedAt";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [];
+    readonly name: "resolver";
+    readonly outputs: readonly [{
+        readonly internalType: "contract IMarketResolver";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address[]";
+        readonly name: "wallets";
+        readonly type: "address[]";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "amount";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "string";
+        readonly name: "tag";
+        readonly type: "string";
+    }, {
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }];
+    readonly name: "setWhitelistedWallet";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8";
+        readonly name: "";
+        readonly type: "uint8";
+    }];
+    readonly name: "sharesLockedInOrders";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }];
+    readonly name: "bookCeiling";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "ceiling";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "bool";
+        readonly name: "closed";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }];
+    readonly name: "bookOpen";
+    readonly outputs: readonly [{
+        readonly internalType: "bool";
+        readonly name: "";
+        readonly type: "bool";
     }];
     readonly stateMutability: "view";
     readonly type: "function";
@@ -14846,145 +15745,26 @@ declare const TrancheMarketAbi: readonly [{
         readonly type: "address";
     }, {
         readonly internalType: "uint256";
+        readonly name: "offerId";
+        readonly type: "uint256";
+    }];
+    readonly name: "cancelBuyOffer";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
         readonly name: "orderId";
         readonly type: "uint256";
     }];
     readonly name: "cancelOrder";
     readonly outputs: readonly [];
     readonly stateMutability: "nonpayable";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly components: readonly [{
-            readonly internalType: "string";
-            readonly name: "marketName";
-            readonly type: "string";
-        }, {
-            readonly internalType: "string";
-            readonly name: "symbol";
-            readonly type: "string";
-        }, {
-            readonly internalType: "uint256";
-            readonly name: "endTime";
-            readonly type: "uint256";
-        }, {
-            readonly internalType: "string[]";
-            readonly name: "optionNames";
-            readonly type: "string[]";
-        }, {
-            readonly internalType: "uint16[]";
-            readonly name: "trancheBP";
-            readonly type: "uint16[]";
-        }, {
-            readonly internalType: "address";
-            readonly name: "maintoken";
-            readonly type: "address";
-        }, {
-            readonly internalType: "bool";
-            readonly name: "frozen";
-            readonly type: "bool";
-        }, {
-            readonly internalType: "uint256";
-            readonly name: "bonding";
-            readonly type: "uint256";
-        }, {
-            readonly internalType: "uint256";
-            readonly name: "seedAmount";
-            readonly type: "uint256";
-        }];
-        readonly internalType: "struct ATrancheMarket.CreateParams";
-        readonly name: "p";
-        readonly type: "tuple";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "deadline";
-        readonly type: "uint256";
-    }, {
-        readonly internalType: "bytes";
-        readonly name: "approvalSignature";
-        readonly type: "bytes";
-    }];
-    readonly name: "createMarket";
-    readonly outputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "marketToken";
-        readonly type: "address";
-    }];
-    readonly stateMutability: "payable";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "marketToken";
-        readonly type: "address";
-    }];
-    readonly name: "disableFreeze";
-    readonly outputs: readonly [];
-    readonly stateMutability: "nonpayable";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }];
-    readonly name: "ecosystems";
-    readonly outputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "factory";
-        readonly type: "address";
-    }, {
-        readonly internalType: "address";
-        readonly name: "swap";
-        readonly type: "address";
-    }, {
-        readonly internalType: "address";
-        readonly name: "usdc";
-        readonly type: "address";
-    }, {
-        readonly internalType: "bool";
-        readonly name: "active";
-        readonly type: "bool";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }];
-    readonly name: "finalTieMask";
-    readonly outputs: readonly [{
-        readonly internalType: "uint256";
-        readonly name: "";
-        readonly type: "uint256";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "marketToken";
-        readonly type: "address";
-    }];
-    readonly name: "finalWinnersMask";
-    readonly outputs: readonly [{
-        readonly internalType: "uint256";
-        readonly name: "";
-        readonly type: "uint256";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [];
-    readonly name: "gatingEnabled";
-    readonly outputs: readonly [{
-        readonly internalType: "bool";
-        readonly name: "";
-        readonly type: "bool";
-    }];
-    readonly stateMutability: "view";
     readonly type: "function";
 }, {
     readonly inputs: readonly [{
@@ -15070,24 +15850,6 @@ declare const TrancheMarketAbi: readonly [{
     readonly type: "function";
 }, {
     readonly inputs: readonly [{
-        readonly internalType: "uint256";
-        readonly name: "n";
-        readonly type: "uint256";
-    }];
-    readonly name: "getInitialReserves";
-    readonly outputs: readonly [{
-        readonly internalType: "uint256";
-        readonly name: "perOutcome";
-        readonly type: "uint256";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "totalReserve";
-        readonly type: "uint256";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
         readonly internalType: "address";
         readonly name: "marketToken";
         readonly type: "address";
@@ -15143,7 +15905,7 @@ declare const TrancheMarketAbi: readonly [{
             readonly name: "isPrivate";
             readonly type: "bool";
         }];
-        readonly internalType: "struct ATrancheMarket.MarketData";
+        readonly internalType: "struct TrancheHostBase.MarketData";
         readonly name: "";
         readonly type: "tuple";
     }];
@@ -15268,19 +16030,33 @@ declare const TrancheMarketAbi: readonly [{
         readonly name: "marketToken";
         readonly type: "address";
     }, {
-        readonly internalType: "uint8[]";
-        readonly name: "ranking";
-        readonly type: "uint8[]";
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
     }, {
         readonly internalType: "uint256";
-        readonly name: "tieMask";
+        readonly name: "amount";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "pricePerShare";
         readonly type: "uint256";
     }];
-    readonly name: "isValidRanking";
+    readonly name: "listOrder";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }];
+    readonly name: "optionCloses";
     readonly outputs: readonly [{
-        readonly internalType: "bool";
-        readonly name: "";
-        readonly type: "bool";
+        readonly internalType: "uint256[]";
+        readonly name: "closes";
+        readonly type: "uint256[]";
     }];
     readonly stateMutability: "view";
     readonly type: "function";
@@ -15302,123 +16078,13 @@ declare const TrancheMarketAbi: readonly [{
         readonly name: "pricePerShare";
         readonly type: "uint256";
     }];
-    readonly name: "listOrder";
-    readonly outputs: readonly [];
+    readonly name: "placeBuyOffer";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "offerId";
+        readonly type: "uint256";
+    }];
     readonly stateMutability: "nonpayable";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "";
-        readonly type: "uint256";
-    }];
-    readonly name: "marketOrders";
-    readonly outputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "seller";
-        readonly type: "address";
-    }, {
-        readonly internalType: "uint8";
-        readonly name: "outcomeId";
-        readonly type: "uint8";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "amount";
-        readonly type: "uint256";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "totalAmount";
-        readonly type: "uint256";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "pricePerShare";
-        readonly type: "uint256";
-    }, {
-        readonly internalType: "bool";
-        readonly name: "active";
-        readonly type: "bool";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }];
-    readonly name: "marketResolver";
-    readonly outputs: readonly [{
-        readonly internalType: "contract IMarketResolver";
-        readonly name: "";
-        readonly type: "address";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [];
-    readonly name: "minSeed";
-    readonly outputs: readonly [{
-        readonly internalType: "uint256";
-        readonly name: "";
-        readonly type: "uint256";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [];
-    readonly name: "moderatorSigner";
-    readonly outputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }];
-    readonly name: "nextOrderId";
-    readonly outputs: readonly [{
-        readonly internalType: "uint256";
-        readonly name: "";
-        readonly type: "uint256";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [];
-    readonly name: "paused";
-    readonly outputs: readonly [{
-        readonly internalType: "bool";
-        readonly name: "";
-        readonly type: "bool";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }, {
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }];
-    readonly name: "pendingPayout";
-    readonly outputs: readonly [{
-        readonly internalType: "uint256";
-        readonly name: "";
-        readonly type: "uint256";
-    }];
-    readonly stateMutability: "view";
     readonly type: "function";
 }, {
     readonly inputs: readonly [{
@@ -15489,84 +16155,138 @@ declare const TrancheMarketAbi: readonly [{
 }, {
     readonly inputs: readonly [{
         readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "bundleId";
+        readonly type: "uint256";
+    }];
+    readonly name: "cancelBundleOffer";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
         readonly name: "wallet";
         readonly type: "address";
+    }];
+    readonly name: "earnBackOf";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "paid";
+        readonly type: "uint256";
     }, {
+        readonly internalType: "uint256";
+        readonly name: "collected";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "left";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
         readonly internalType: "address";
         readonly name: "marketToken";
         readonly type: "address";
+    }, {
+        readonly internalType: "uint256[]";
+        readonly name: "offerIds";
+        readonly type: "uint256[]";
+    }, {
+        readonly internalType: "uint256[]";
+        readonly name: "bundleIds";
+        readonly type: "uint256[]";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "fraction";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "minSurplus";
+        readonly type: "uint256";
     }];
-    readonly name: "removeWhitelist";
+    readonly name: "matchSet";
     readonly outputs: readonly [];
     readonly stateMutability: "nonpayable";
     readonly type: "function";
 }, {
     readonly inputs: readonly [{
         readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }];
-    readonly name: "resolvedAt";
-    readonly outputs: readonly [{
-        readonly internalType: "uint256";
-        readonly name: "";
-        readonly type: "uint256";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [];
-    readonly name: "resolver";
-    readonly outputs: readonly [{
-        readonly internalType: "contract IMarketResolver";
-        readonly name: "";
-        readonly type: "address";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address[]";
-        readonly name: "wallets";
-        readonly type: "address[]";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "amount";
-        readonly type: "uint256";
-    }, {
-        readonly internalType: "string";
-        readonly name: "tag";
-        readonly type: "string";
-    }, {
-        readonly internalType: "address";
         readonly name: "marketToken";
         readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "inputToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "inputAmount";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "minTokens";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "deadline";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256[]";
+        readonly name: "askPrices";
+        readonly type: "uint256[]";
     }];
-    readonly name: "setWhitelistedWallet";
+    readonly name: "mintSet";
     readonly outputs: readonly [];
     readonly stateMutability: "nonpayable";
     readonly type: "function";
 }, {
     readonly inputs: readonly [{
         readonly internalType: "address";
-        readonly name: "";
+        readonly name: "marketToken";
         readonly type: "address";
     }, {
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
+        readonly internalType: "uint256[]";
+        readonly name: "orderIds";
+        readonly type: "uint256[]";
     }, {
-        readonly internalType: "uint8";
-        readonly name: "";
-        readonly type: "uint8";
+        readonly internalType: "uint256[]";
+        readonly name: "prices";
+        readonly type: "uint256[]";
     }];
-    readonly name: "sharesLockedInOrders";
-    readonly outputs: readonly [{
+    readonly name: "repriceOrders";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
         readonly internalType: "uint256";
-        readonly name: "";
+        readonly name: "fraction";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "slices";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "minOut";
         readonly type: "uint256";
     }];
-    readonly stateMutability: "view";
+    readonly name: "returnSet";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
     readonly type: "function";
 }];
 
@@ -15599,6 +16319,66 @@ declare const TrancheMarketPrivateAbi: readonly [{
         readonly type: "uint256";
     }];
     readonly name: "BetFunded";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "uint256";
+        readonly name: "offerId";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "refund";
+        readonly type: "uint256";
+    }];
+    readonly name: "BuyOfferClosed";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "uint256";
+        readonly name: "offerId";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "buyer";
+        readonly type: "address";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "amount";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "pricePerShare";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "escrow";
+        readonly type: "uint256";
+    }];
+    readonly name: "BuyOfferCreated";
     readonly type: "event";
 }, {
     readonly anonymous: false;
@@ -15734,6 +16514,26 @@ declare const TrancheMarketPrivateAbi: readonly [{
         readonly type: "uint256";
     }];
     readonly name: "OrderFilled";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "uint256";
+        readonly name: "orderId";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "pricePerShare";
+        readonly type: "uint256";
+    }];
+    readonly name: "OrderRepriced";
     readonly type: "event";
 }, {
     readonly anonymous: false;
@@ -15882,72 +16682,6 @@ declare const TrancheMarketPrivateAbi: readonly [{
     readonly type: "function";
 }, {
     readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "marketToken";
-        readonly type: "address";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "orderId";
-        readonly type: "uint256";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "fill";
-        readonly type: "uint256";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "maxCost";
-        readonly type: "uint256";
-    }];
-    readonly name: "buyOrder";
-    readonly outputs: readonly [];
-    readonly stateMutability: "nonpayable";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "marketToken";
-        readonly type: "address";
-    }, {
-        readonly internalType: "uint8";
-        readonly name: "outcomeId";
-        readonly type: "uint8";
-    }, {
-        readonly internalType: "uint256[]";
-        readonly name: "orderIds";
-        readonly type: "uint256[]";
-    }, {
-        readonly internalType: "address";
-        readonly name: "inputToken";
-        readonly type: "address";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "totalInput";
-        readonly type: "uint256";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "minShares";
-        readonly type: "uint256";
-    }];
-    readonly name: "buyOrdersAndContract";
-    readonly outputs: readonly [];
-    readonly stateMutability: "nonpayable";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "marketToken";
-        readonly type: "address";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "orderId";
-        readonly type: "uint256";
-    }];
-    readonly name: "cancelOrder";
-    readonly outputs: readonly [];
-    readonly stateMutability: "nonpayable";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
         readonly components: readonly [{
             readonly internalType: "string";
             readonly name: "marketName";
@@ -15959,6 +16693,10 @@ declare const TrancheMarketPrivateAbi: readonly [{
         }, {
             readonly internalType: "uint256";
             readonly name: "endTime";
+            readonly type: "uint256";
+        }, {
+            readonly internalType: "uint256";
+            readonly name: "eventEnd";
             readonly type: "uint256";
         }, {
             readonly internalType: "string[]";
@@ -16041,6 +16779,20 @@ declare const TrancheMarketPrivateAbi: readonly [{
         readonly name: "";
         readonly type: "address";
     }];
+    readonly name: "eventEnd";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
     readonly name: "finalKey";
     readonly outputs: readonly [{
         readonly internalType: "bytes32";
@@ -16072,6 +16824,448 @@ declare const TrancheMarketPrivateAbi: readonly [{
         readonly type: "uint256";
     }];
     readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "bytes32";
+        readonly name: "key";
+        readonly type: "bytes32";
+    }];
+    readonly name: "getRanking";
+    readonly outputs: readonly [{
+        readonly internalType: "uint8[]";
+        readonly name: "ranking";
+        readonly type: "uint8[]";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "tieMask";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }];
+    readonly name: "getVoters";
+    readonly outputs: readonly [{
+        readonly internalType: "address[]";
+        readonly name: "";
+        readonly type: "address[]";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "isMarketVoter";
+    readonly outputs: readonly [{
+        readonly internalType: "bool";
+        readonly name: "";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "voter";
+        readonly type: "address";
+    }, {
+        readonly internalType: "bool";
+        readonly name: "status";
+        readonly type: "bool";
+    }];
+    readonly name: "manageVoter";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address[]";
+        readonly name: "wallets";
+        readonly type: "address[]";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "amount";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "string";
+        readonly name: "tag";
+        readonly type: "string";
+    }, {
+        readonly internalType: "bool";
+        readonly name: "status";
+        readonly type: "bool";
+    }];
+    readonly name: "manageWhitelist";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly name: "marketBuyOffers";
+    readonly outputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "buyer";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly internalType: "bool";
+        readonly name: "active";
+        readonly type: "bool";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "amount";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "pricePerShare";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "escrow";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly name: "marketOrders";
+    readonly outputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "seller";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "amount";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "totalAmount";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "pricePerShare";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "bool";
+        readonly name: "active";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [];
+    readonly name: "minSeedPrivate";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [];
+    readonly name: "minSeedPublic";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "nextBuyOfferId";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "nextOrderId";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [];
+    readonly name: "paused";
+    readonly outputs: readonly [{
+        readonly internalType: "bool";
+        readonly name: "";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8";
+        readonly name: "";
+        readonly type: "uint8";
+    }];
+    readonly name: "sharesLockedInOrders";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address[]";
+        readonly name: "buyers";
+        readonly type: "address[]";
+    }, {
+        readonly internalType: "bool";
+        readonly name: "status";
+        readonly type: "bool";
+    }];
+    readonly name: "togglePrivateEventBuyers";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "userCanBuyEvent";
+    readonly outputs: readonly [{
+        readonly internalType: "bool";
+        readonly name: "";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8[]";
+        readonly name: "ranking";
+        readonly type: "uint8[]";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "tieMask";
+        readonly type: "uint256";
+    }];
+    readonly name: "vote";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "";
+        readonly type: "address";
+    }];
+    readonly name: "voterKey";
+    readonly outputs: readonly [{
+        readonly internalType: "bytes32";
+        readonly name: "";
+        readonly type: "bytes32";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }];
+    readonly name: "bookCeiling";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "ceiling";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "bool";
+        readonly name: "closed";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }];
+    readonly name: "bookOpen";
+    readonly outputs: readonly [{
+        readonly internalType: "bool";
+        readonly name: "";
+        readonly type: "bool";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "orderId";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "fill";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "maxCost";
+        readonly type: "uint256";
+    }];
+    readonly name: "buyOrder";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly internalType: "uint256[]";
+        readonly name: "orderIds";
+        readonly type: "uint256[]";
+    }, {
+        readonly internalType: "address";
+        readonly name: "inputToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "totalInput";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "minShares";
+        readonly type: "uint256";
+    }];
+    readonly name: "buyOrdersAndContract";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "offerId";
+        readonly type: "uint256";
+    }];
+    readonly name: "cancelBuyOffer";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "orderId";
+        readonly type: "uint256";
+    }];
+    readonly name: "cancelOrder";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
     readonly type: "function";
 }, {
     readonly inputs: readonly [{
@@ -16198,7 +17392,7 @@ declare const TrancheMarketPrivateAbi: readonly [{
             readonly name: "isPrivate";
             readonly type: "bool";
         }];
-        readonly internalType: "struct ATrancheMarketPrivate.MarketData";
+        readonly internalType: "struct TrancheHostBase.MarketData";
         readonly name: "";
         readonly type: "tuple";
     }];
@@ -16255,28 +17449,6 @@ declare const TrancheMarketPrivateAbi: readonly [{
         readonly name: "marketToken";
         readonly type: "address";
     }, {
-        readonly internalType: "bytes32";
-        readonly name: "key";
-        readonly type: "bytes32";
-    }];
-    readonly name: "getRanking";
-    readonly outputs: readonly [{
-        readonly internalType: "uint8[]";
-        readonly name: "ranking";
-        readonly type: "uint8[]";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "tieMask";
-        readonly type: "uint256";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "marketToken";
-        readonly type: "address";
-    }, {
         readonly internalType: "address";
         readonly name: "user";
         readonly type: "address";
@@ -16290,38 +17462,6 @@ declare const TrancheMarketPrivateAbi: readonly [{
         readonly internalType: "uint256";
         readonly name: "";
         readonly type: "uint256";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "marketToken";
-        readonly type: "address";
-    }];
-    readonly name: "getVoters";
-    readonly outputs: readonly [{
-        readonly internalType: "address[]";
-        readonly name: "";
-        readonly type: "address[]";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }, {
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }];
-    readonly name: "isMarketVoter";
-    readonly outputs: readonly [{
-        readonly internalType: "bool";
-        readonly name: "";
-        readonly type: "bool";
     }];
     readonly stateMutability: "view";
     readonly type: "function";
@@ -16352,59 +17492,19 @@ declare const TrancheMarketPrivateAbi: readonly [{
         readonly internalType: "address";
         readonly name: "marketToken";
         readonly type: "address";
-    }, {
-        readonly internalType: "address";
-        readonly name: "voter";
-        readonly type: "address";
-    }, {
-        readonly internalType: "bool";
-        readonly name: "status";
-        readonly type: "bool";
     }];
-    readonly name: "manageVoter";
-    readonly outputs: readonly [];
-    readonly stateMutability: "nonpayable";
+    readonly name: "optionCloses";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256[]";
+        readonly name: "closes";
+        readonly type: "uint256[]";
+    }];
+    readonly stateMutability: "view";
     readonly type: "function";
 }, {
     readonly inputs: readonly [{
         readonly internalType: "address";
         readonly name: "marketToken";
-        readonly type: "address";
-    }, {
-        readonly internalType: "address[]";
-        readonly name: "wallets";
-        readonly type: "address[]";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "amount";
-        readonly type: "uint256";
-    }, {
-        readonly internalType: "string";
-        readonly name: "tag";
-        readonly type: "string";
-    }, {
-        readonly internalType: "bool";
-        readonly name: "status";
-        readonly type: "bool";
-    }];
-    readonly name: "manageWhitelist";
-    readonly outputs: readonly [];
-    readonly stateMutability: "nonpayable";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "";
-        readonly type: "uint256";
-    }];
-    readonly name: "marketOrders";
-    readonly outputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "seller";
         readonly type: "address";
     }, {
         readonly internalType: "uint8";
@@ -16416,84 +17516,16 @@ declare const TrancheMarketPrivateAbi: readonly [{
         readonly type: "uint256";
     }, {
         readonly internalType: "uint256";
-        readonly name: "totalAmount";
-        readonly type: "uint256";
-    }, {
-        readonly internalType: "uint256";
         readonly name: "pricePerShare";
         readonly type: "uint256";
-    }, {
-        readonly internalType: "bool";
-        readonly name: "active";
-        readonly type: "bool";
     }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [];
-    readonly name: "minSeedPrivate";
+    readonly name: "placeBuyOffer";
     readonly outputs: readonly [{
         readonly internalType: "uint256";
-        readonly name: "";
+        readonly name: "offerId";
         readonly type: "uint256";
     }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [];
-    readonly name: "minSeedPublic";
-    readonly outputs: readonly [{
-        readonly internalType: "uint256";
-        readonly name: "";
-        readonly type: "uint256";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }];
-    readonly name: "nextOrderId";
-    readonly outputs: readonly [{
-        readonly internalType: "uint256";
-        readonly name: "";
-        readonly type: "uint256";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [];
-    readonly name: "paused";
-    readonly outputs: readonly [{
-        readonly internalType: "bool";
-        readonly name: "";
-        readonly type: "bool";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }, {
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }, {
-        readonly internalType: "uint8";
-        readonly name: "";
-        readonly type: "uint8";
-    }];
-    readonly name: "sharesLockedInOrders";
-    readonly outputs: readonly [{
-        readonly internalType: "uint256";
-        readonly name: "";
-        readonly type: "uint256";
-    }];
-    readonly stateMutability: "view";
+    readonly stateMutability: "nonpayable";
     readonly type: "function";
 }, {
     readonly inputs: readonly [{
@@ -16501,71 +17533,17 @@ declare const TrancheMarketPrivateAbi: readonly [{
         readonly name: "marketToken";
         readonly type: "address";
     }, {
-        readonly internalType: "address[]";
-        readonly name: "buyers";
-        readonly type: "address[]";
+        readonly internalType: "uint256[]";
+        readonly name: "orderIds";
+        readonly type: "uint256[]";
     }, {
-        readonly internalType: "bool";
-        readonly name: "status";
-        readonly type: "bool";
+        readonly internalType: "uint256[]";
+        readonly name: "prices";
+        readonly type: "uint256[]";
     }];
-    readonly name: "togglePrivateEventBuyers";
+    readonly name: "repriceOrders";
     readonly outputs: readonly [];
     readonly stateMutability: "nonpayable";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }, {
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }];
-    readonly name: "userCanBuyEvent";
-    readonly outputs: readonly [{
-        readonly internalType: "bool";
-        readonly name: "";
-        readonly type: "bool";
-    }];
-    readonly stateMutability: "view";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "marketToken";
-        readonly type: "address";
-    }, {
-        readonly internalType: "uint8[]";
-        readonly name: "ranking";
-        readonly type: "uint8[]";
-    }, {
-        readonly internalType: "uint256";
-        readonly name: "tieMask";
-        readonly type: "uint256";
-    }];
-    readonly name: "vote";
-    readonly outputs: readonly [];
-    readonly stateMutability: "nonpayable";
-    readonly type: "function";
-}, {
-    readonly inputs: readonly [{
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }, {
-        readonly internalType: "address";
-        readonly name: "";
-        readonly type: "address";
-    }];
-    readonly name: "voterKey";
-    readonly outputs: readonly [{
-        readonly internalType: "bytes32";
-        readonly name: "";
-        readonly type: "bytes32";
-    }];
-    readonly stateMutability: "view";
     readonly type: "function";
 }];
 
@@ -16712,6 +17690,98 @@ declare const TrancheReaderAbi: readonly [{
         readonly name: "marketToken";
         readonly type: "address";
     }, {
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "usdcAmount";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256[]";
+        readonly name: "orderIds";
+        readonly type: "uint256[]";
+    }, {
+        readonly internalType: "address";
+        readonly name: "user";
+        readonly type: "address";
+    }];
+    readonly name: "potentialPayout";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "sharesAfter";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "lowTokens";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "highTokens";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "lowUsdb";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "highUsdb";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "host";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "inputToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "amount";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "address";
+        readonly name: "minter";
+        readonly type: "address";
+    }];
+    readonly name: "quoteMintSet";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "tokens";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "fee";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "fraction";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "spotValue";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "host";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
         readonly internalType: "address";
         readonly name: "user";
         readonly type: "address";
@@ -16724,6 +17794,44 @@ declare const TrancheReaderAbi: readonly [{
     }, {
         readonly internalType: "uint256";
         readonly name: "usdbPayout";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "host";
+        readonly type: "address";
+    }, {
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "fraction";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "address";
+        readonly name: "user";
+        readonly type: "address";
+    }];
+    readonly name: "quoteReturnSet";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "tokens";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "fee";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "waived";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "pairOut";
         readonly type: "uint256";
     }];
     readonly stateMutability: "view";
@@ -18359,6 +19467,13 @@ type AmountOf = (raw: bigint) => Amount;
 /** Every key of an object type, each member's keys for a union (`keyof` alone keeps only the keys they share). */
 type AllKeys<T> = T extends unknown ? keyof T : never;
 /**
+ * The keys of an options type `T` written once as a literal `{ key: true, ... }` checked against the type: tsc fails
+ * when the literal misses a key of `T` or names one `T` does not have, so a key list never drifts from its type.
+ */
+type KeyMap<T> = {
+    readonly [K in AllKeys<T> & string]: true;
+};
+/**
  * The allowed keys of one options type, made by `optionKeys<T>({ ... })` next to the type. It belongs to that type:
  * `optsOf` / `checkKeys` take only the list made for the type of the object they check.
  */
@@ -18386,12 +19501,26 @@ interface CreateMarketParams {
     /** Outcome labels, 2 to the host's limit (at most 255). Gating on and no `approval` given: at most 150, each at most 120 characters. */
     outcomes: string[];
     /**
-     * Unix seconds; 0 = open-ended, otherwise at least 60 s ahead of chain time. Gating on and no `approval` given: at
-     * least 3660 s and at most 1825 days ahead (the approval route's clock; the later of chain time and this machine's
-     * clock stands in for it).
+     * When betting closes, unix seconds: at least 60 s ahead of chain time. For an event, its start is best. Give exactly
+     * one of `endTime` (above 0) or `openEnded: true`: neither, both, or `endTime: 0` alone is `ValidationError('endTime')`
+     * before any read. Gating on and no `approval` given: at least 3660 s and at most 1825 days ahead (the approval route's
+     * clock; the later of chain time and this machine's clock stands in for it).
      */
-    endTime: number | bigint;
-    /** Payout slices per finishing position in bps: 1-10 entries, not more than the outcomes, each a whole number of at least the outcome count (a number or bigint: strings and booleans are refused), never increasing, sum 10000. Default `[10000]` (winner takes all). */
+    endTime?: number | bigint;
+    /**
+     * A question with no date: betting runs until someone proposes a result (public) or the first panel vote (private).
+     * A real boolean; `true` only without an `endTime` (or with `endTime: 0`). Default false.
+     */
+    openEnded?: boolean;
+    /**
+     * When the result is due, unix seconds. Left out, null or 0 (the default): when betting closes. `RESULT_ANY_TIME` (1):
+     * it can come in any time before the close (the first proposal, or a private market's first vote, closes betting).
+     * A later time: betting closes at `endTime` and the result waits until then (a race: close at the start, result at
+     * the finish). An earlier time: the result may come in from then. Needs a dated market. Sent in the canonical form:
+     * a value equal to `endTime` is sent as 0, a time already past as 1.
+     */
+    eventEnd?: number | bigint | null;
+    /** Payout slices per finishing position in bps: 1-10 entries, fewer than the outcomes, each a whole number of at least the outcome count (a number or bigint: strings and booleans are refused), never increasing, sum 10000. Default `[10000]` (winner takes all). */
     trancheBP?: (number | bigint)[];
     /**
      * Main the market settles through (address or address-book key). Default: the default main. Its pair must be active
@@ -18422,6 +19551,18 @@ interface CreateMarketParams {
      * threw: see `createMarket`). Omit it to request one when gating is on.
      */
     approval?: MarketApproval;
+}
+/** `createMarket` on the public host: answers may close on their own dates. */
+interface CreatePublicMarketParams extends CreateMarketParams {
+    /**
+     * Each answer's own betting close, unix seconds, one per answer: 0 = with the market (at `endTime`). Left out, null or
+     * [] (the default): every answer closes with the market. Only on a dated, winner-takes-all market (`trancheBP`
+     * [10000]) whose result is due when betting closes (`eventEnd` 0); each own close at least 60 s ahead (gating on and no
+     * `approval` given: 3660 s) and before `endTime`; at least one answer closes with the market
+     * (`ValidationError('optionCloses')` otherwise, before any read). An answer's bets stop at its own close and its
+     * result may be proposed from then. Sent in the canonical form: `endTime` entries as 0, a list of only 0s as [].
+     */
+    optionCloses?: (number | bigint)[] | null;
 }
 /**
  * An error `createMarket` / `createMarketWithMetadata` threw after it held a valid approval that it did not use up: the
@@ -18478,6 +19619,8 @@ interface MarketMetadataOptions {
      */
     outcomeArt?: Record<string, string> | null;
 }
+/** The create keys both hosts share (PrivateMarkets builds its own lists from it). */
+declare const SHARED_CREATE_MARKET_KEY_MAP: KeyMap<CreateMarketParams>;
 /** Why an upload after the create failed. The market exists: finish with `retryMarketMetadata`, never create again. */
 interface MarketUploadError {
     /** 'market': the market address is unknown (MarketCreated missing); 'image' / 'metadata': that upload failed. */
@@ -18637,6 +19780,10 @@ interface CreateCall {
     symbol: string;
     outcomes: string[];
     endTime: bigint;
+    /** The signed results time (0 = at endTime). */
+    eventEnd: bigint;
+    /** The signed per-answer closes ([] = none; the private host never sends any). */
+    optionCloses: bigint[];
     trancheBP: number[];
     main: Address;
     frozen: boolean;
@@ -18721,8 +19868,8 @@ declare abstract class MarketsBase extends BaseModule {
     /** Upload the image (unless already hosted) and the metadata of `market`. Never throws: failures go in `uploadError`. */
     private uploadMarketMetadata;
     /**
-     * 2..cap outcomes; `bp`: 1-10 entries, at most the outcomes, each a whole number of at least n bps (a JS number or a
-     * bigint; strings, booleans and fractions are refused, nothing is coerced), never increasing, sum 10000. Returns the
+     * 2..cap outcomes; `bp`: 1-10 entries, fewer than the outcomes, each a whole number of at least n bps (a JS number or
+     * a bigint; strings, booleans and fractions are refused, nothing is coerced), never increasing, sum 10000. Returns the
      * slices as numbers.
      */
     protected checkOutcomesAndTranches(n: number, bp: readonly unknown[], cap: bigint): number[];
@@ -18747,8 +19894,9 @@ declare abstract class MarketsBase extends BaseModule {
     protected marketFormatters(market: Address, md: MarketData, input?: Address): Promise<[AmountOf, AmountOf]>;
     /**
      * Read-only bet eligibility: the rules `buy` checks before sending, in order. Host paused, market resolved, outcome
-     * range; then on the public host endTime and a live proposal (dated or open-ended), on the private host the invite
-     * list, endTime and the first vote (open-ended); then the frozen whitelist, whether bets can be paid in right now
+     * range; then on the public host the outcome's betting close (its own close, else endTime) and a live proposal
+     * (dated or open-ended), on the private host the invite list, the close and the first panel vote (dated markets
+     * too); then the frozen whitelist, whether bets can be paid in right now
      * ('convert closed') and the market's main is on an active pair ('pair not active'; a bet paid in the market token
      * itself with no fee is not affected), and, for a bet paid in anything but the market token or the main (or with a
      * bet fee), whether the main's trading has opened ('Trading is not enabled') and whether an issuer has paused an
@@ -18837,6 +19985,8 @@ declare abstract class MarketsBase extends BaseModule {
     protected requireCreator(market: Address): Promise<MarketData>;
 }
 
+/** Sets (mint, return, matching) trade on public markets of at most this many outcomes. */
+declare const MAX_SET_OUTCOMES = 150;
 /** A market host: 'public' (`client.addresses.tranche`), 'private' (`tranchePrivate`) or a host address. */
 type HostRef = 'public' | 'private' | Address;
 type HostKind = 'public' | 'private';
@@ -19016,6 +20166,52 @@ interface RedeemPlan {
 interface LiveOutcome extends OutcomeInfo {
     /** Live odds, scaled by 1e18 (0 when the pool is empty). */
     oddsE18: bigint;
+    /**
+     * Betting on this outcome has closed: its own close (or the market's) has passed, a result is proposed, the market is
+     * resolved, or (private) the first panel vote landed. A closed outcome still trades on the order book.
+     */
+    closed: boolean;
+    /**
+     * The highest price a listed share of it can be bought at now, in the book's unit (pair asset per share, 1e18 scale):
+     * the pool's live price while open, 99% of the most one share can be paid once closed. 0 while nothing can fill
+     * (resolved, a possible void, or a closed outcome nobody holds).
+     */
+    ceiling: bigint;
+}
+/** A market's two times and each outcome's betting close (`marketReader.getTimes`). Unix seconds. */
+interface MarketTimesInfo {
+    /** When betting closes; 0 = open-ended. */
+    endTime: bigint;
+    /**
+     * When the result is due, as set at creation: 0 = when betting closes. A value at or before the market's creation
+     * (the canonical 1) means the result can come in any time (`resultAnyTime`).
+     */
+    eventEnd: bigint;
+    /** Each outcome's betting close: its own close, else `endTime` (all 0 on an open-ended market). */
+    optionCloses: bigint[];
+    /** The result can come in any time before the close (the first proposal, or first panel vote, closes betting). */
+    resultAnyTime: boolean;
+    /** From when a result of the whole market may come in: `eventEnd` if set, else `endTime` (0 = any time, open-ended). */
+    resultsFrom: bigint;
+}
+/** `potentialPayout`: what the position pays if the outcome finishes first. */
+interface PotentialPayout {
+    /** Shares of the outcome after the purchase (raw, 18 dec). */
+    sharesAfter: bigint;
+    /** The low end (winner-takes-all: equal to `high`; a podium: the other paid places taken by the biggest outcomes). */
+    low: PayoutQuote;
+    /** The high end (a podium: the other paid places taken by the cheapest outcomes). */
+    high: PayoutQuote;
+}
+/** `potentialPayout` options. */
+interface PotentialPayoutOptions {
+    /** Pair-asset budget of a purchase to price in (raw); 0 or left out = the position as it is. */
+    amount?: bigint | null;
+    /** Sell orders the purchase sweeps first (the rest goes to the pool while betting is open). */
+    orderIds?: readonly (bigint | number)[] | null;
+    /** Whose position; default the signer, else 0x0. */
+    user?: Address | null;
+    host?: HostRef | null;
 }
 /**
  * Live state of a market, read from the chain (the fields the API serves from its database or no longer serves).
@@ -19060,6 +20256,16 @@ interface MarketLive {
     finalWinnersMask: bigint | null;
     /** Private host: key of the winning ranking (zero when unresolved / INVALID). Null on the public host. */
     finalKey: Hex | null;
+    /** When the result is due (see `MarketTimesInfo.eventEnd`). */
+    eventEnd: bigint;
+    /** Each outcome's betting close (its own, else `endTime`; all 0 when open-ended). */
+    optionCloses: bigint[];
+    /** The result can come in any time before the close. */
+    resultAnyTime: boolean;
+    /** The order book trades now: fills, sales into buy offers (not while paused, resolved, or a void is possible). */
+    bookOpen: boolean;
+    /** Sets (mint, return, matching) trade now: a public, dated market past `endTime`, book open, at most 150 outcomes. */
+    setsOpen: boolean;
 }
 /**
  * What `user` can redeem on a market now. Zero payout and a null `quote` when unresolved or nothing is owed.
@@ -19174,6 +20380,31 @@ declare class MarketReaderModule extends BaseModule {
      */
     getMarketLive(market: Address, host?: HostRef | null): Promise<MarketLive>;
     /**
+     * A market's two times and each outcome's betting close: `endTime` (0 = open-ended), `eventEnd` (when the result is
+     * due; 0 = at the close), `optionCloses` (each outcome's own close, else `endTime`; all 0 when open-ended),
+     * `resultAnyTime` (the result can come in any time before the close: an `eventEnd` at or before the creation) and
+     * `resultsFrom` (`eventEnd` if set, else `endTime`). Host detected when omitted.
+     */
+    getTimes(market: Address, host?: HostRef | null): Promise<MarketTimesInfo>;
+    /** `getTimes` of a resolved market context. */
+    timesOf(ctx: MarketContext): Promise<MarketTimesInfo>;
+    /**
+     * What `user`'s whole position on `outcome` is paid if it finishes first, after a purchase of `amount` (raw pair asset,
+     * sweeping `orderIds` first, the rest at the pool while betting on it is open; 0 or left out = the position as it is):
+     * `sharesAfter`, and `low` / `high` in market tokens and what they sell for now. Winner-takes-all: low = high. A
+     * podium: a range for first place alone (a tie, or a lower place, pays less). All zero on a resolved or unknown
+     * market. `user` defaults to the signer, else 0x0. Pass a real amount, never a "max".
+     */
+    potentialPayout(market: Address, outcome: number, opts?: PotentialPayoutOptions | null): Promise<PotentialPayout>;
+    /**
+     * Why betting on `outcome` is closed now, or null when it is open (the host's `buy` order: resolved, its own close or
+     * the market's, a private market's first vote, a live proposal on a public market). Reads the clock, not the book.
+     */
+    closeReason(ctx: MarketContext, outcome: number): Promise<{
+        reason: 'market resolved' | 'Betting closed' | 'Outcome proposed';
+        message: string;
+    } | null>;
+    /**
      * What `user` (default the signer) can redeem on `market` now: the tokens owed, their one-shot value and, when
      * something is owed, `quoteRedemption` (single vs sliced). Host detected when omitted.
      */
@@ -19213,14 +20444,16 @@ declare class MarketReaderModule extends BaseModule {
      */
     quoteBet(params: QuoteBetParams): Promise<BetQuote>;
     /**
-     * The smallest bet `bettor` can place in `inputToken` (raw input units, 1% margin): the input must convert to at least
-     * `minBet` and clear the precision floor (a smaller bet reverts without a reason).
-     * `bettor` defaults to the signer, else 0x0. Throws 'quote' when the market or the input cannot be priced ('pair not
-     * active' when that is because the market's main is on a paused pair), and 'above cap' when an outside hop on the
-     * input's route cannot take a probe of it right now (its message says when waiting about 12 seconds clears it, or to
-     * send less); an RPC failure of a probe is `BasisRpcError`, never 'quote'.
+     * The smallest bet `bettor` can place in `inputToken` on `outcome` (raw input units, 1% margin): the input must
+     * convert to at least `minBet` and clear the precision floor (a smaller bet reverts without a reason).
+     * `bettor` defaults to the signer, else 0x0. `outcome` (0-255): the outcome the probes are priced on; left out or
+     * null: outcome 0, or when it takes no bets the first outcome still taking bets by the clock. A closed outcome takes no bet: its
+     * close reason is thrown ('Betting closed', 'Outcome proposed', 'market resolved'). Throws 'quote' when the market or
+     * the input cannot be priced ('pair not active' when that is because the market's main is on a paused pair), and
+     * 'above cap' when an outside hop on the input's route cannot take a probe of it right now (its message says when
+     * waiting about 12 seconds clears it, or to send less); an RPC failure of a probe is `BasisRpcError`, never 'quote'.
      */
-    minBetInput(host: HostRef | null | undefined, market: Address, inputToken: Address, bettor?: Address): Promise<MinBetInput>;
+    minBetInput(host: HostRef | null | undefined, market: Address, inputToken: Address, bettor?: Address | null, outcome?: number | null): Promise<MinBetInput>;
     /** Redemption quote: single vs sliced proceeds, recommended slices, partial plan. `amount` = market tokens. */
     quoteRedemption(market: Address, amount: bigint): Promise<RedemptionQuote>;
     /** Proceeds (raw pair asset) of selling `amount` market tokens in `slices` equal chunks (1 up to the reader's slice limit). */
@@ -19241,6 +20474,8 @@ declare class MarketReaderModule extends BaseModule {
      * `user` defaults to the signer. A null option is left out, as None in PY.
      */
     redeemPlan(params: RedeemPlanParams): Promise<RedeemPlan>;
+    /** The first outcome whose betting close (its own, else endTime) is still ahead of the clock; 0 when none is or open-ended. */
+    private firstOpenOutcome;
     private outcomeArg;
     private slicesArg;
     /** The minimum bet of a market, market tokens. */
@@ -20017,7 +21252,7 @@ declare class UpDownAsset {
 }
 
 /** `getClaimables` sections, in result order. */
-type ClaimableSection = 'holderRewards' | 'markets' | 'upDown' | 'vesting' | 'vault' | 'liquidations';
+type ClaimableSection = 'holderRewards' | 'markets' | 'offerRefunds' | 'upDown' | 'vesting' | 'vault' | 'liquidations';
 declare const CLAIMABLE_SECTIONS: readonly ClaimableSection[];
 /**
  * Inputs of `getClaimables`. A list left out (or null) is fetched (API lists, plus the chain for holder-reward tokens); a
@@ -20039,6 +21274,12 @@ interface GetClaimablesOptions {
      * (`api.getWalletMarkets`, every page).
      */
     markets?: (Address | RedeemableRef)[] | null;
+    /**
+     * Markets to check for money still locked in the wallet's buy offers and offers against outcomes (resolved or not;
+     * same entries as `markets`). Default: `markets` when it is given, else every market of the wallet
+     * (`api.getWalletMarkets`, every page, any status).
+     */
+    offerMarkets?: (Address | RedeemableRef)[] | null;
     /** Up/Down rounds to quote. Default: `claimableBets` of the wallet's Up/Down record on this chain's Up/Down contract. */
     upDownRounds?: UpDownClaimRef[] | null;
     /**
@@ -20046,6 +21287,24 @@ interface GetClaimablesOptions {
      * liquidation leftovers and the holder-reward token list. Default: none.
      */
     loanHubs?: Address[] | null;
+}
+/**
+ * Money still locked in one of the wallet's offers, on any market, resolved or not: nothing refunds an open offer at
+ * the result, so it is collected by cancelling it. A buy offer: `orderBook.cancelBuyOffer(market, id)`; an offer
+ * against outcomes: `orderBook.cancelAgainstOffer(market, id)`.
+ */
+interface OfferRefundClaimable {
+    market: Address;
+    host: Address;
+    /** 'buyOffer': shares of one outcome; 'againstOffer': an offer against outcomes (a payout if any other outcome wins). */
+    kind: 'buyOffer' | 'againstOffer';
+    id: bigint;
+    /** The outcomes it buys: one for a buy offer; every outcome but the ones it is against, for an offer against. */
+    outcomes: number[];
+    /** Still taking sales (cancelling also stops it); false: done, with money its fills did not use. */
+    active: boolean;
+    /** What a cancel returns now, in the market's pair asset. */
+    refund: Amount;
 }
 /** Holder rewards claimable on one factory token (`factory.claimRewards(token)`), in the token's pair asset. */
 interface HolderRewardClaimable {
@@ -20143,6 +21402,8 @@ interface Claimables {
     markets: Redeemable[];
     /** Markets that could not be placed (unknown host or market), not read. */
     skippedMarkets: SkippedMarket[];
+    /** Money still locked in the wallet's buy offers and offers against outcomes (`offerMarkets`), refund > 0 only. */
+    offerRefunds: OfferRefundClaimable[];
     /** `updown.getClaimable` over the rounds (every round given; a 0 payout = not quotable now). */
     upDown: UpDownClaimables;
     /** `vesting.getVestingsOf(user, { role: 'beneficiary' })` with `claimable > 0`. */
@@ -20152,7 +21413,7 @@ interface Claimables {
     /** Liquidation leftovers: loans, leverage positions, then vesting loans awaiting settlement. */
     liquidations: LiquidationClaimable[];
     /**
-     * Sum per asset, first-seen order, non-zero only: holder rewards, market `pairPayout`, Up/Down payouts, vesting
+     * Sum per asset, first-seen order, non-zero only: holder rewards, market `pairPayout`, offer refunds, Up/Down payouts, vesting
      * claimables, vault `claimable`, and loan / leverage leftovers (vesting-loan leftovers return to their schedule
      * and are not counted). Each asset keeps its own decimals and unit ('pairAsset' for a main's pair asset, 'main' for a
      * main, 'token' for any other token: the rule of write results, used by every section).
@@ -22375,6 +23636,8 @@ declare class PaperModule extends BaseModule {
     private tokenOf;
 }
 
+/** Sell orders one sweep takes at most (about 360k gas each on the full fee path; the contract sets no limit). */
+declare const MAX_SWEEP_ORDERS = 25;
 /** A market host: `'public'` (`addresses.tranche`), `'private'` (`addresses.tranchePrivate`) or a host address. */
 /**
  * A null option (or null options) is left out, as None in PY: the default applies. Every method below takes `opts` null;
@@ -22409,15 +23672,136 @@ interface MarketOrder {
     /** Not cancelled and not fully filled. Orders on a resolved market stay "active" but can no longer be filled. */
     active: boolean;
 }
-/** `getBuyOrderCost`: what filling `fill` shares costs `buyer`, in the market's pair asset. */
+/**
+ * `getBuyOrderCost`: what filling `fill` shares costs `buyer`, in the market's pair asset. On the book the buyer pays
+ * the fee, always; the seller receives the whole price.
+ */
 interface BuyOrderCost {
-    /** The fill's base price (before fees). */
+    /** The fill's base price (before the fee). */
     baseCost: Amount;
+    /** The buyer's fee on top of the price. */
     buyerTax: Amount;
-    /** What the buyer pays (base + buyer tax): `buyOrder`'s `maxCost` is derived from this. */
+    /** What the buyer pays (the price + the buyer's fee): `buyOrder`'s `maxCost` is derived from this. */
     totalCostToBuyer: Amount;
-    /** What the seller receives after their tax. */
+    /** What the seller receives: the whole price (a seller who minted sets may also earn back part of the buyer's fee). */
     netToSeller: Amount;
+}
+/** `getSharePrice`: the book's price cap of an outcome now. */
+interface BookPrice {
+    /**
+     * The highest price a listed share can be bought at now, pair asset per share (1e18 scale): the pool's live price
+     * while betting on the outcome is open; once it has closed, 99% of the most one share can be paid. 0 while nothing can
+     * fill (a resolved market, a possible void, a closed outcome nobody holds).
+     */
+    price: bigint;
+    /**
+     * Betting on the outcome has closed (its close, a live proposal, a first panel vote, the result): market-priced
+     * listings no longer fill, and a new listing needs a price.
+     */
+    closed: boolean;
+}
+/** A buy offer: shares wanted at a price, its money locked in the market host (`getBuyOffers`). */
+interface BuyOffer {
+    offerId: bigint;
+    market: Address;
+    host: Address;
+    hostKind: HostKind;
+    buyer: Address;
+    outcomeId: number;
+    /** Shares still wanted (raw, 18 decimals). */
+    amount: bigint;
+    /** The price offered: pair asset per share, scaled by 1e18. */
+    pricePerShare: bigint;
+    /** `pricePerShare` as a decimal string of the pair asset per share ("0.42"). */
+    price: string;
+    /** Still taking sales. */
+    active: boolean;
+    /** The money still locked (raw pair asset: the price of what is left, plus the buyer's fee). */
+    escrow: bigint;
+    /** Money its buyer can take back now with `cancelBuyOffer` (an open offer, or a done one whose refund was refused). */
+    refundable: boolean;
+}
+interface GetBuyOffersOptions extends HostOptions {
+    /** Only offers still taking sales (default false). */
+    activeOnly?: boolean | null;
+    /** Only offers on this outcome. */
+    outcome?: number | null;
+    /** Only this wallet's offers. */
+    buyer?: Address | null;
+}
+interface PlaceBuyOfferResult extends TxResult {
+    /** The new offer's id (`BuyOfferCreated`; null when the event is missing). */
+    offerId: bigint | null;
+    /** Shares wanted (raw, 18 decimals). */
+    amount: bigint;
+    /** The price sent: pair asset per share, scaled by 1e18. */
+    pricePerShare: bigint;
+    /** The money locked: the price of the shares plus your fee (`BuyOfferCreated.escrow`; the quote when the event is missing). */
+    escrow: Amount;
+}
+interface CancelBuyOfferResult extends TxResult {
+    offerId: bigint;
+    /** What came back (`BuyOfferClosed.refund`; null when the event is missing). */
+    refund: Amount | null;
+}
+/**
+ * An offer against outcomes on a public market (`getAgainstOffers`): it buys a payout of `units` market tokens if any
+ * outcome in `outcomes` wins, its money locked in the market host.
+ */
+interface AgainstOffer {
+    offerId: bigint;
+    market: Address;
+    host: Address;
+    buyer: Address;
+    /** The outcomes it pays on: every outcome but the ones it is against. */
+    outcomes: number[];
+    /** Payout still wanted (raw market tokens, 18 decimals). */
+    units: bigint;
+    /** The price offered: pair asset per unit of payout, scaled by 1e18. */
+    pricePerUnit: bigint;
+    /** `pricePerUnit` as a decimal string of the pair asset per unit ("0.42"). */
+    price: string;
+    /** Still taking sales. */
+    active: boolean;
+    /** The money still locked (raw pair asset). */
+    escrow: bigint;
+    /** Money its buyer can take back now with `cancelAgainstOffer` (an open offer, or a done one whose refund was refused). */
+    refundable: boolean;
+}
+interface GetAgainstOffersOptions {
+    /** Only offers still taking sales (default false). */
+    activeOnly?: boolean | null;
+    /** Only this wallet's offers. */
+    buyer?: Address | null;
+}
+interface CancelAgainstOfferResult extends TxResult {
+    offerId: bigint;
+    /** What came back (read from the cancel's event; null when the event is missing). */
+    refund: Amount | null;
+}
+/** One change of `repriceOrders`: a sell order of yours and its new price. */
+interface RepriceChange {
+    orderId: bigint | number;
+    /** The new price, pair asset per share: a number/string like 0.42, or a bigint scaled by 1e18. Never 0. */
+    pricePerShare: number | string | bigint;
+}
+/** Why `repriceOrders` passed an order over (it keeps its old price). */
+type RepricePassedReason = 'inactive' | 'order too small' | 'changed meanwhile';
+interface RepriceOrdersResult extends TxResult {
+    /** The orders that took their new price (`OrderRepriced`), in log order. */
+    repriced: {
+        orderId: bigint;
+        pricePerShare: bigint;
+    }[];
+    /**
+     * The orders sent that kept their old price: filled or cancelled ('inactive'), what is left of them worth under one
+     * unit of the market's main at the new price ('order too small': cancel that one instead), or one that changed after
+     * the reads ('changed meanwhile'). A reprice that passes some over is a result, not an error.
+     */
+    passedOver: {
+        orderId: bigint;
+        reason: RepricePassedReason;
+    }[];
 }
 /** `getBuyOrderAmountsOut`: how many shares `budget` fills on one order, as `buyer`. */
 interface BuyOrderAmountsOut {
@@ -22432,7 +23816,7 @@ interface BuyOrderAmountsOut {
 }
 interface BuyOrderOptions extends HostOptions {
     /**
-     * Explicit ceiling on what the buyer pays (raw pair asset, buyer tax included), never 0 (a fraction, a string or 0:
+     * Explicit ceiling on what the buyer pays (raw pair asset, your fee included), never 0 (a fraction, a string or 0:
      * `ValidationError('maxCost')`, checked before any read). Omit to derive it from `getBuyOrderCost`.
      */
     maxCost?: bigint;
@@ -22477,11 +23861,11 @@ interface OrderFill {
     outcomeId: number;
     /** Shares bought. */
     amount: bigint;
-    /** The fill's base price, before fees. */
+    /** The fill's base price, before the fee. */
     cost: Amount;
-    /** What the buyer paid, buyer tax included. */
+    /** What the buyer paid: the price plus the buyer's fee. */
     buyerPaid: Amount;
-    /** What the seller received after their tax. */
+    /** What the seller received: the price, plus any part of the buyer's fee the seller earned back. */
     sellerNet: Amount;
 }
 /**
@@ -22541,27 +23925,34 @@ interface BuyOrdersResult extends TxResult {
 }
 /**
  * The P2P order book of both prediction-market hosts. Sellers list shares at a price in the market's pair asset
- * (locked, not escrowed); buyers fill at or below the live share price (`getSharePrice`) and pay in that pair asset.
- * Every write syncs to `/api/v1/sync`, which decodes the order events.
+ * (locked, not escrowed); buyers fill at or below the book's price cap (`getSharePrice`) and pay in that pair asset,
+ * plus their fee: the buyer pays the fee, always, and a seller receives the whole price. Buyers can also leave buy
+ * offers (their money locked in the host) for holders to sell into. Every write syncs to `/api/v1/sync`, which decodes
+ * the order events.
  */
 declare class OrderBookModule extends BaseModule {
     private readonly hostCache;
     /**
-     * List `amount` shares of `outcome` for sale: raw bigint (18 decimals) or a human number/string ("2.5" shares).
-     * @param pricePerShare the pair asset per share: a number/string like 1.25, or a bigint scaled by 1e18. 0 = the live
-     *   share price at fill time; else 0.001 to 1,000,000. A price above the live share price lists, but fills only once
-     *   the live price reaches it.
+     * List `amount` shares of `outcome` for sale: raw bigint (18 decimals) or a human number/string ("2.5" shares). The
+     * buyer pays the fee: you receive the whole price.
+     * @param pricePerShare the pair asset per share: a number/string like 1.25, or a bigint scaled by 1e18. 0 = follow the
+     *   pool's live price (only while betting on the outcome is open: once it has closed a price is needed, rule 'Price
+     *   needed', and a market-priced listing stops filling); else 0.001 to 1,000,000. A price above the book's cap lists,
+     *   but fills only once the cap reaches it. The listing must be worth at least one unit of the market's main (about
+     *   $1 on a $10,000 pool) at its price (a market-priced one at the live price): rule 'order too small'.
      */
     listOrder(market: Address, outcome: number, amount: bigint | number | string, pricePerShare: number | string | bigint, opts?: HostOptions | null): Promise<ListOrderResult>;
     /** Cancel one of the signer's active orders (also allowed while paused or after resolution). */
     cancelOrder(market: Address, orderId: bigint | number, opts?: HostOptions | null): Promise<CancelOrderResult>;
     /**
      * Fill `fill` shares of one order: raw bigint (18 decimals) or a human number/string. Pays in the market's pair
-     * asset (approved to the host). `maxCost` defaults to the quoted `totalCostToBuyer` plus slippage. `fill` in the
-     * result is what the tx bought (`OrderFilled`). On the public host no order fills while INVALID is proposed or
-     * backed by a vote (rule `'Invalid proposed'`). A fill that carries a fee (buyer or seller tax) is refused before
-     * the approval while the host cannot take fees (`'convert closed'`) or the market's main is on a paused pair
-     * (`'pair not active'`). Every fill is refused before the approval while the issuer
+     * asset (approved to the host): the price plus your fee (the seller receives the whole price). `maxCost` defaults to
+     * the quoted `totalCostToBuyer` plus slippage. `fill` in the result is what the tx bought (`OrderFilled`). An order
+     * fills at its price only at or under the book's cap (`getSharePrice`); a market-priced order fills at the pool price
+     * while betting on its outcome is open and not at all once it has closed (rule 'orderPrice'). On both hosts no order
+     * fills while the book is stopped: INVALID proposed or backed by a vote (rule `'Invalid proposed'`). A fill that
+     * carries a fee is refused before the approval while the host cannot take fees (`'convert closed'`) or the market's
+     * main is on a paused pair (`'pair not active'`). Every fill is refused before the approval while the issuer
      * of the pair asset has paused it (`'pair asset paused'`: the fill is paid in it). When the fill's simulation fails
      * because the seller can't receive the pair asset right now (the token refuses transfers to that wallet), the rule is
      * `'sellerBlocked'`.
@@ -22571,14 +23962,15 @@ declare class OrderBookModule extends BaseModule {
      * Sweep several orders on `outcome` with a pair-asset `budget`: raw bigint or a human number/string in the pair
      * asset's decimals. Orders only by default: the unspent budget stays with the buyer. With `opts.amm` the rest buys
      * the AMM (`inputToken` = the pair asset; the AMM bet rules of `checkBuy` apply when the rest is above fill dust, 255
-     * raw: below it no AMM leg runs) and the whole budget is approved. `minShares` defaults to the quoted shares
-     * (order quotes, + `estimateSharesOut` with `amm`) minus slippage. As on chain, an order the host cannot fill is
-     * skipped: another outcome, your own, priced above the live share price, already filled or cancelled. Without `amm`,
-     * when that leaves nothing to fill, the first skipped order's rule is thrown (`orderOutcome`, `ownOrder`,
-     * `orderPrice`). On the public host a sweep that would fill an order is refused while INVALID is proposed or backed
-     * by a vote (`'Invalid proposed'`). A sweep whose fills carry a fee (buyer or seller tax) is refused before the
-     * approval while the host cannot take fees (`'convert closed'`) or the market's main is on a paused pair (`'pair not
-     * active'`), with or without `amm`; every sweep is refused before the approval while the issuer of the pair asset has
+     * raw: below it no AMM leg runs, and none once betting on the outcome has closed: the rest then stays with the buyer)
+     * and the whole budget is approved. `minShares` defaults to the quoted shares (order quotes, + `estimateSharesOut`
+     * with `amm`) minus slippage. As on chain, an order the host cannot fill is skipped: another outcome, your own, priced
+     * above the book's cap, market-priced after the close, already filled or cancelled. Without `amm`, when that leaves
+     * nothing to fill, the first skipped order's rule is thrown (`orderOutcome`, `ownOrder`, `orderPrice`). A sweep with
+     * an open order on the outcome is refused while the book is stopped (INVALID proposed or backed by a vote, either
+     * host: `'Invalid proposed'`), before the per-order rules. At most 25 orders per sweep (`'orderIds'`). A sweep whose
+     * fills carry a fee is refused before the approval while the host cannot take fees (`'convert closed'`) or the
+     * market's main is on a paused pair (`'pair not active'`), with or without `amm`; every sweep is refused before the approval while the issuer of the pair asset has
      * paused it (`'pair asset paused'`: the budget is paid in it). When the sweep's simulation fails, the sellers of the
      * orders it would fill are
      * checked: orders whose seller can't receive the pair asset right now (the token refuses transfers to that wallet)
@@ -22615,7 +24007,8 @@ declare class OrderBookModule extends BaseModule {
     getNextOrderId(market: Address, opts?: HostOptions | null): Promise<bigint>;
     /**
      * Cost of filling `fill` shares (raw bigint, 18 decimals, or a human number/string) of an order, in the market's
-     * pair asset, priced at `buyer`'s tax rate (default: the signer).
+     * pair asset, with `buyer`'s fee (default: the signer). The seller receives the whole price (`netToSeller`). A plain
+     * cost sum: it does not check that the order can fill (`getBuyOrderAmountsOut` does).
      */
     getBuyOrderCost(market: Address, orderId: bigint | number, fill: bigint | number | string, buyer?: Address, opts?: HostOptions | null): Promise<BuyOrderCost>;
     /**
@@ -22625,14 +24018,72 @@ declare class OrderBookModule extends BaseModule {
      */
     getBuyOrderAmountsOut(market: Address, orderId: bigint | number, budget: bigint | number | string, buyer?: Address, opts?: HostOptions | null): Promise<BuyOrderAmountsOut>;
     /**
-     * The live share price of `outcome`, in the book's unit: whole pair-asset units per share, scaled by 1e18. An order
-     * fills only at or below it, and a market-priced order fills at it. It moves with bets and with the market token's
-     * price.
+     * The book's price cap of `outcome` now (`price`, whole pair-asset units per share, scaled by 1e18) and whether
+     * betting on it has closed (`closed`). An order fills only at or below the cap. While betting is open the cap is the
+     * pool's live price (a market-priced order fills at it); once it has closed, 99% of the most one share can be paid,
+     * and market-priced orders no longer fill. It moves with bets and with the market token's price. 0 while nothing can
+     * fill (resolved, a possible void, a closed outcome nobody holds).
      */
-    getSharePrice(market: Address, outcome: number, opts?: HostOptions | null): Promise<bigint>;
+    getSharePrice(market: Address, outcome: number, opts?: HostOptions | null): Promise<BookPrice>;
+    /**
+     * Whether the book trades now on `market`: fills of sell orders and sales into buy offers. False while the host is
+     * paused, the market is resolved, or a void is possible (INVALID proposed, or backed by a panel vote). Listing,
+     * repricing and cancelling stay open while it is false (not after the result).
+     */
+    isBookOpen(market: Address, opts?: HostOptions | null): Promise<boolean>;
+    /**
+     * Leave a buy offer: `amount` shares of `outcome` (raw bigint, 18 decimals, or a human number/string) at
+     * `pricePerShare` (pair asset per share: a number/string like 0.42, or a bigint scaled by 1e18; 0.001 to 1,000,000,
+     * never 0). Locks the price of the shares plus your fee in the market's pair asset (approved to the host, with a
+     * little headroom in case your fee rate moves before it lands); holders sell into it at its price, any time before
+     * the result, and what it does not use comes back when it is done or cancelled. It fills only while its price is at
+     * or under the book's cap (`getSharePrice`): above it, it waits. Worth at least one unit of the market's main
+     * ('order too small'). Refused before the approval: host paused ('host paused'), unknown or resolved market, outcome
+     * out of range ('outcome'), the pair asset's decimals ('pair unit'), the balance ('insufficient balance'), a paused
+     * pair asset ('pair asset paused'). Both hosts. Nothing refunds an open offer at the result: cancel it to collect.
+     */
+    placeBuyOffer(market: Address, outcome: number, amount: bigint | number | string, pricePerShare: number | string | bigint, opts?: HostOptions | null): Promise<PlaceBuyOfferResult>;
+    /**
+     * Cancel one of your buy offers and take back what is left of its money, or collect what a finished offer could not
+     * refund. Any time: also while paused and after the result. Refused before sending when the offer is not yours (or
+     * does not exist) or has nothing left ('offerBuyer' / 'nothing to refund').
+     */
+    cancelBuyOffer(market: Address, offerId: bigint | number, opts?: HostOptions | null): Promise<CancelBuyOfferResult>;
+    /**
+     * Every buy offer on a market (ids 0 .. next-1), optionally only active ones, one outcome, or one buyer. Escrows are
+     * raw pair asset. An offer with `refundable` set still holds money its buyer can collect (`cancelBuyOffer`), also
+     * after the result.
+     */
+    getBuyOffers(market: Address, opts?: GetBuyOffersOptions | null): Promise<BuyOffer[]>;
+    /**
+     * Cancel one of your offers against outcomes (public markets) and take back what is left of its money, or collect
+     * what a finished offer could not refund. Any time: also while paused and after the result. Refused before sending
+     * when the offer is not yours (or does not exist) or has nothing left ('offerBuyer' / 'nothing to refund').
+     * `getClaimables` lists the offers that still hold money.
+     */
+    cancelAgainstOffer(market: Address, offerId: bigint | number): Promise<CancelAgainstOfferResult>;
+    /**
+     * Every offer against outcomes on a public market (ids 0 .. next-1), optionally only active ones or one buyer's.
+     * Escrows are raw pair asset. An offer with `refundable` set still holds money its buyer can collect
+     * (`cancelAgainstOffer`), also after the result. None on a private market.
+     */
+    getAgainstOffers(market: Address, opts?: GetAgainstOffersOptions | null): Promise<AgainstOffer[]>;
+    /**
+     * New prices for your sell orders, in one transaction: each `{ orderId, pricePerShare }` (0.001 to 1,000,000 of the
+     * pair asset per share, never 0). The shares stay listed and the orders keep their ids. Refused before sending:
+     * `changes` not a non-empty array of such objects ('changes'), an order twice ('orderIds'), the market resolved
+     * ('market resolved'), an order that is not yours or does not exist ('orderSeller'), and an active market-priced order
+     * (it can't be repriced: cancel it and list it again with a price; 'Price needed'). As on chain, an order of yours that
+     * was filled or cancelled, or whose rest would be worth under one unit of the market's main at its new price, keeps
+     * its old price: the result lists them in `passedOver` (the `OrderRepriced` logs compared with the ids sent). When
+     * every order would be passed over nothing is sent ('nothing to reprice'). Also while the host is paused.
+     */
+    repriceOrders(market: Address, changes: readonly RepriceChange[], opts?: HostOptions | null): Promise<RepriceOrdersResult>;
     /** The host of `market`: explicit, or detected when left out or null (public first, then private; cached per market). */
     private resolveHost;
     private detectHost;
+    /** The address book's public host: offers against outcomes live only there. */
+    private publicHost;
     /** A view on the host, typed by the public ABI (both hosts expose the same order-book functions). */
     private read;
     /** `send` on the host with its own ABI (its `/api/v1/sync` is awaited there). */
@@ -22641,24 +24092,38 @@ declare class OrderBookModule extends BaseModule {
     private readOrder;
     private checkOutcomeId;
     private checkOutcome;
-    /** The live share price of an outcome, as a fill uses it (same rounding): pair asset per share, 1e18 scale. */
-    private currentPrice;
     /**
-     * "Invalid proposed": the public host fills no order while INVALID is the live proposal or has a panel vote in the
-     * current round. The private host has no such stop.
+     * The book's cap of an outcome now and whether betting on it has closed (`bookCeiling`): the one view the fills, the
+     * sweeps and the sales into buy offers all read. Pair asset per share, 1e18 scale.
      */
-    private checkInvalidLive;
+    private ceiling;
     /**
-     * Does any of a sweep's quoted fills carry a fee (a buyer or seller tax above 0)? The buyer tax comes with the budget
-     * quote; the seller's is read (`getBuyOrderCost` of that fill) only when no fill has a buyer tax.
+     * "Invalid proposed": the book fills nothing while it is stopped (`bookOpen` false; on either host: INVALID proposed
+     * or backed by a panel vote, once the caller has checked the pause and the result).
      */
-    private fillsCarryFee;
+    private checkBookOpen;
+    /**
+     * Does the seller of a fill earn back all of the buyer's `fee` (a set minter on the public host, while their
+     * earn-back lasts)? Then no fee reaches the protocol and its path need not be open. False on the private host.
+     */
+    private earnBackCovers;
+    /** One unit of the market's main in raw pair asset (its launch pair reserve / 10,000; at least 1): the smallest new order. */
+    private minOrderOf;
+    /**
+     * A new listing or buy offer of `shares` at `price` (pair asset per share, 1e18 scale) must be worth at least one unit
+     * of the market's main ('order too small'). Returns its value (raw pair asset).
+     */
+    private checkMinOrder;
+    private readBuyOffer;
     /**
      * The checks of a fill that carries a fee: 'convert closed' while the host cannot take fees, 'pair not active' while
      * the market's main is on a paused pair. Either would revert the fill after its approval.
      */
     private checkFeePath;
-    /** The first reasonless `fill` rule an order breaks (active, not the buyer's own, priced at or below the live share price), or null. */
+    /**
+     * The first reasonless `fill` rule an order breaks (active, not the buyer's own, a price it can fill at now: at or
+     * under the book's cap, and market-priced only while betting on its outcome is open), or null.
+     */
     private fillBlock;
     /** "pair unit": the book settles only when the pair asset's decimals match the market's main. */
     private checkPairUnit;
@@ -22742,6 +24207,11 @@ interface ResolverConstants {
     VETO_FLOOR: bigint;
     /** The flat bond a trusted proposer (`isTrustedProposer`) posts to propose or to dispute. */
     TRUSTED_BOND: bigint;
+    /**
+     * On a dated market whose betting has closed, only BASIS proposes for this long (seconds) after the results time (or
+     * `endTime`, whichever is later); then every wallet may. Read live.
+     */
+    HOUSE_WINDOW: number;
     BOND_TOKEN: Address;
     /** One whole `BOND_TOKEN`, in raw units. */
     BOND_UNIT: bigint;
@@ -22793,6 +24263,17 @@ interface ResolverStatus {
     hasProposal: boolean;
     /** INVALID is the live proposal, or a panel voter voted INVALID in the current round (`isInvalidLive`): no order fills. */
     invalidLive: boolean;
+    /** Two panel votes for INVALID in one round: the book stays stopped until the dispute ends, even if the round reopens. */
+    invalidHeld: boolean;
+    /** When the result is due, as set at creation (0 = at the close; at or before the creation = any time). */
+    eventEnd: number;
+    /** Each outcome's betting close (its own, else `endTime`; all 0 when open-ended). */
+    optionCloses: number[];
+    /**
+     * Some outcomes close before `endTime`: a proposal naming one waits for its close (BASIS's wallets excepted). A
+     * dispute, a vote or a veto may name any outcome, also one whose own close has not passed.
+     */
+    optionClosesSet: boolean;
     inDispute: boolean;
     inVeto: boolean;
     isResolved: boolean;
@@ -22813,11 +24294,19 @@ interface ResolverStatus {
     vetoBond: bigint | null;
     deadlines: {
         /**
-         * Dated markets: the creator may propose from `endTime`, anyone else from `endTime + 15 min`. 0 = any time. A trusted
-         * proposer may propose INVALID before both.
+         * From when a result may be proposed (the earliest result; a ranking naming outcomes with later closes waits for the
+         * latest of them): `house` is the results time, when BASIS's window opens; `public` is for every other wallet, the
+         * creator included (before `endTime` anyone may propose from the results time at once; once betting has closed,
+         * the first `HOUSE_WINDOW` after the results time is for BASIS). 0 / 0 on an open-ended market (any time). BASIS's
+         * wallets may also propose any result before `house`, for example when the result is known early, so a dated
+         * market can stop taking bets, or be resolved, before its `endTime`.
          */
-        proposeFromCreator: number;
-        proposeFromOthers: number;
+        proposeFrom: {
+            house: number;
+            public: number;
+        };
+        /** Dated market: from this time every wallet may propose (max(results time, endTime) + HOUSE_WINDOW); null when open-ended. */
+        houseWindowEnds: number | null;
         /** Undisputed proposal: disputes are accepted before this; `finalizeUncontested` from it. */
         disputeUntil?: number;
         finalizeUncontestedFrom?: number;
@@ -22826,7 +24315,10 @@ interface ResolverStatus {
         vetoFrom?: number;
         /** `finalizeMarket` from here (DISPUTE_PERIOD + VETO_PERIOD after the dispute / reopen). */
         finalizeFrom?: number;
-        /** A quorum'd, strictly leading EARLY may finalize from here. */
+        /**
+         * EARLY may finalize from here when it leads alone with a quorum and with the votes of more than half the panel
+         * (`voterCount`); any other EARLY lead waits for `finalizeFrom`.
+         */
         earlyFastFrom?: number;
     };
     /** Present when a user was given (or the client has a signer). Key-dependent rules (dispute/veto key) are not checked. */
@@ -22836,9 +24328,12 @@ interface ResolverStatus {
         isTrustedProposer: boolean;
         hasVoted: boolean;
         actions: {
-            /** Propose a ranking. */
+            /** Propose a ranking (the earliest result: see `deadlines.proposeFrom`). BASIS's wallets: any time. */
             propose: ActionCheck;
-            /** Propose INVALID: as `propose`, except that a trusted proposer may do it before the propose window opens. */
+            /**
+             * Propose INVALID: as `propose`, but from the market's own results time, which comes later than the earliest
+             * result when outcomes close on their own dates. BASIS's wallets: any time.
+             */
             proposeInvalid: ActionCheck;
             dispute: ActionCheck;
             finalizeUncontested: ActionCheck;
@@ -22970,8 +24465,9 @@ declare class MarketResolverModule extends BaseModule {
      */
     getVoterCount(market?: Address): Promise<number>;
     /**
-     * Trusted proposers post the flat `TRUSTED_BOND` to propose or to dispute, skip the optional proposal rule, and may
-     * propose INVALID on a dated market before its endTime (a cancelled event, a broken question).
+     * Trusted proposers (BASIS's wallets) post the flat `TRUSTED_BOND` to propose or to dispute, skip the optional
+     * proposal rule, and may propose any result on a dated market at any time: INVALID for a cancelled event or a broken
+     * question, the real result once it is known early.
      */
     isTrustedProposer(addr: Address, market?: Address): Promise<boolean>;
     /** EARLY cycles on `market` (each doubles the next proposal bond, up to `BOND_MAX`). */
@@ -22997,10 +24493,17 @@ declare class MarketResolverModule extends BaseModule {
     private userFlags;
     /** Everything the pre-checks need, read fresh. */
     private snapshot;
+    /**
+     * The host's times of a market: its results time, each outcome's close and whether some close early. A host without
+     * the views (an older ranked host) reads as "none", as the resolver itself falls back to `endTime`.
+     */
+    private hostTimes;
     private checkMarket;
     /**
-     * `key`: the key to propose, null for any ranking. A dated market takes proposals from endTime (its creator) or
-     * endTime + 15 min (everyone else); a trusted proposer may propose INVALID before that.
+     * `key`: the key to propose, null for any ranking (`picks` null: the earliest result). A dated market takes a
+     * proposal of `picks` from a public wallet (the creator included) from its results time (`resultsFromOf`): at once
+     * while betting is still open (before `endTime`), else HOUSE_WINDOW later. BASIS's wallets (`trusted`) may propose any
+     * result at any time (owner's ruling 2026-12-11), so `key` no longer changes the answer. Open-ended: any time.
      */
     private checkPropose;
     /**
@@ -23012,9 +24515,18 @@ declare class MarketResolverModule extends BaseModule {
     private checkDispute;
     private checkFinalizeUncontested;
     private checkVote;
+    /** The vote of the current round has a winner: a quorum and no tie for the lead. */
+    private voteHasWinner;
+    /**
+     * `key`: the result the veto names (null: any). With a winner in the vote a veto names any result but that winner
+     * ('Cannot veto to the vote winner'); with none it needs a third result, neither the proposal nor the dispute's
+     * ('Veto needs a third result'). EARLY follows the same rule.
+     */
     private checkVeto;
     private checkFinalizeMarket;
     private fail;
+    /** The message of a 'Too early to propose' for `picks` (when it opens for this wallet: only public wallets wait). */
+    private tooEarly;
     /**
      * Validate a ranking against the market (client-side rules, then the host's own check). `[]` = INVALID, always
      * legal. Picks must be integers 0-255 (`rankingEntry`): nothing is coerced.
@@ -23029,9 +24541,14 @@ declare class MarketResolverModule extends BaseModule {
     /**
      * Propose a result. `ranking` lists the finish order of the top-K slots (ties included per `tieMask`); `[]` proposes
      * INVALID. Bond: `getRequiredBond(market)` in `BOND_TOKEN`, approved exactly.
-     * The creator may propose from `endTime`, anyone else 15 minutes later; open-ended markets any time. A trusted
-     * proposer may propose INVALID (`[]`) on a dated market before that, for a cancelled event or a broken question; it
-     * runs the normal dispute and vote steps. Every market takes no bets while a proposal is live. When the
+     * A dated market takes a result from its results time (`eventEnd` when set, else the latest betting close among the
+     * outcomes it names, else `endTime`): while betting is still open anyone may propose from then, at once (the proposal
+     * stops the bets); once betting has closed, the first `HOUSE_WINDOW` after the results time (or `endTime`, whichever
+     * is later) is for BASIS, then every wallet may propose, the creator included (`getStatus(...).deadlines.proposeFrom`).
+     * Open-ended markets: any time. BASIS's wallets (`isTrustedProposer`) may propose any result on a dated market at any
+     * time: INVALID for a cancelled event or a broken question, the real result once it is known early. It runs the normal
+     * dispute and vote steps, so a dated market can stop taking bets, or be resolved, before its `endTime`. Every market
+     * takes no bets while a proposal is live. When the
      * resolver has its optional proposal rule on, a wallet the rule refuses gets `ValidationError('Rules: not qualified')`
      * before any bond is approved (trusted proposers skip the rule). `bondPosted` comes from the `Proposal` event.
      */
@@ -23040,9 +24557,11 @@ declare class MarketResolverModule extends BaseModule {
     proposeOutcome(market: Address, outcome: number): Promise<ResolverTxResult>;
     /**
      * Dispute the live proposal with another result (`[]` = INVALID). Within PROPOSAL_PERIOD of the proposal, not by
-     * the proposer, key must differ. Bond: `getDisputeBond`, approved exactly. `bondPosted` comes from the
-     * `DisputeStarted` event. Risk: a losing dispute loses the bond to the winner and insurance. `ranking` must be an
-     * array (anything else, null included, is `ValidationError('ranking')` before any read): EARLY is `disputeEarly`.
+     * the proposer, key must differ. Any valid result may be named, also an outcome whose own close has not passed: name
+     * one only when it is decided; if the proposal simply came too soon, use `disputeEarly`. Bond: `getDisputeBond`,
+     * approved exactly. `bondPosted` comes from the `DisputeStarted` event. Risk: a losing dispute loses the bond to the
+     * winner and insurance. `ranking` must be an array (anything else, null included, is `ValidationError('ranking')`
+     * before any read): EARLY is `disputeEarly`.
      */
     dispute(market: Address, ranking: readonly number[], tieMask?: bigint): Promise<ResolverTxResult>;
     /**
@@ -23057,8 +24576,9 @@ declare class MarketResolverModule extends BaseModule {
      */
     private doDispute;
     /**
-     * Panel vote (`[]` = INVALID). Authorized voters only, one vote per round, within DISPUTE_PERIOD of the dispute. The
-     * key is computed (and the picks checked) before anything is read or sent. `round` comes from `Vote`.
+     * Panel vote (`[]` = INVALID). Authorized voters only, one vote per round, within DISPUTE_PERIOD of the dispute. Any
+     * valid result may be named, also an outcome whose own close has not passed. The key is computed (and the picks
+     * checked) before anything is read or sent. `round` comes from `Vote`.
      */
     vote(market: Address, ranking: readonly number[], tieMask?: bigint): Promise<ResolverTxResult>;
     /** Panel vote for EARLY. */
@@ -23071,14 +24591,28 @@ declare class MarketResolverModule extends BaseModule {
     /** Formatter for amounts in the market's pair asset, resolved before sending. */
     private pairOf;
     /**
-     * Veto toward another result (`[]` = INVALID; EARLY is not allowed). From disputeStartTime + DISPUTE_PERIOD, once,
-     * not by the proposer or disputer, key neither the proposal's nor the dispute's.
-     * Bond: `getVetoBond`, approved exactly. After a veto only BASIS resolves the market.
+     * Veto the panel's result toward another one (`[]` = INVALID; EARLY: `vetoEarly`). From disputeStartTime +
+     * DISPUTE_PERIOD, once, not by the proposer or the disputer. When the vote has a winner (a quorum and no tie) the veto
+     * names any result but that winner ('Cannot veto to the vote winner'), the proposal and the dispute's result included;
+     * with no winner it needs a third result, neither of those two ('Veto needs a third result'). An outcome whose own
+     * close has not passed may be named too. Bond: `getVetoBond`, approved exactly. After a veto only BASIS resolves the
+     * market.
      * `bondPosted` comes from the `Vetoed` event. Risk: a losing veto loses its whole bond to insurance. A winning veto
-     * gets its bond back plus a quarter of the other two bonds, capped at 2x its own.
+     * that named the proposal or the dispute's result pays that side its bond plus half the losing bond and the vetoer
+     * theirs plus a quarter; any other winning veto earns a quarter of the losing bonds.
      */
     veto(market: Address, ranking: readonly number[], tieMask?: bigint): Promise<ResolverTxResult>;
-    /** The first two rules of every ranked action: a ranked market, then a legal ranking (`null` / `[]` skip the second). */
+    /**
+     * Veto the panel's result toward EARLY: the result is not in yet. The same rules as `veto` (EARLY may be named when it
+     * lost the vote; with no winner in the vote it must be a third result). Bond: `getVetoBond`, approved exactly. BASIS
+     * then rules; an EARLY ruling opens the market for another round.
+     */
+    vetoEarly(market: Address): Promise<ResolverTxResult>;
+    /**
+     * The first rules of every ranked action, in the contract's order: a ranked market, then a legal ranking (`null` /
+     * `[]` skip it). No outcome is refused for its own close here: once a proposal is live, a dispute, a vote and a veto
+     * may name any valid result (owner's ruling 2026-12-12).
+     */
     private preRanked;
     /**
      * Resolve an undisputed proposal once PROPOSAL_PERIOD has passed (anyone; refunds the proposer's bond).
@@ -23099,6 +24633,179 @@ declare class MarketResolverModule extends BaseModule {
     private marketEvent;
 }
 
+/** A match takes at most this many buy offers and bundle offers (one transaction's gas). */
+declare const MAX_MATCH_PIECES = 24;
+/** Why sets cannot be minted, returned or matched right now (`blocked` of the quotes). */
+interface SetBlock {
+    /** The rule a write would throw: 'Sets closed', 'not whitelisted', 'min bet', 'set too small', 'Set shares', 'leaves dust', 'fraction'. */
+    reason: string;
+    message: string;
+}
+interface QuoteMintSetOptions {
+    /** What the set is paid in: the market's pair asset (default), its main, or the market token. */
+    input?: Address | null;
+    /** Whose fee the quote takes. Default: the signer, else 0x0. */
+    minter?: Address | null;
+}
+/** `quoteMintSet`: what a set bought with `amount` is worth. */
+interface MintSetQuote {
+    input: Address;
+    /** The input amount (in the input token). */
+    amount: Amount;
+    /** Market tokens the input converts to, before the fee. */
+    tokens: Amount;
+    /** Your fee, in market tokens (you earn it back from your buyers' fees, see `getEarnBack`). */
+    fee: Amount;
+    /** What the set is worth in market tokens: `tokens - fee`. */
+    netTokens: Amount;
+    /** The set's size against the pot before the mint (1e18 = the whole market). */
+    fraction: bigint;
+    /** The set's share of the pot right after the mint, bps. */
+    shareOfPotBps: number;
+    /** The set is above 5% of the pot: several smaller mints lose far less to price impact than one large one. */
+    largeSet: boolean;
+    /** `netTokens` at the market token's live price, in the pair asset. */
+    spotValue: Amount;
+    /** Paid in the pair asset: what the fee and the mint's price impact cost, bps of the input (`amount - spotValue`). Null for another input. */
+    costBps: number | null;
+    /** `costBps` above 2%. */
+    highCost: boolean;
+    /** The `minTokens` `mintSet` would send: `netTokens` less the client's trade slippage. */
+    minTokens: bigint;
+    /** Why `mintSet` would refuse it now (sets closed, under the minimum, a presale whitelist, an empty market), or null. */
+    blocked: SetBlock | null;
+}
+interface MintSetOptions {
+    /** What the set is paid in: the market's pair asset (default), its main, or the market token. */
+    input?: Address | null;
+    /**
+     * List the new pieces for sale in the same transaction: one price per outcome (pair asset per share, a number/string
+     * or a 1e18-scaled bigint; 0 = keep that piece). Every listed piece must be worth at least one unit of the market's
+     * main at its price, or nothing is sent ('order too small'). Left out or []: nothing is listed.
+     */
+    askPrices?: (number | string | bigint)[] | null;
+    /** The least market tokens the set may be worth after the fee (raw, never 0). Default: the quote less the slippage. */
+    minTokens?: bigint | null;
+    slippageBps?: number | null;
+    /** Unix seconds (chain time) after which the mint reverts "Deadline". Default: latest block + 600 s. */
+    deadline?: bigint | number | null;
+}
+interface MintSetResult extends TxResult {
+    input: Address;
+    amount: Amount;
+    /** The floor sent (market tokens after the fee). */
+    minTokens: Amount;
+    deadline: bigint;
+    /** The set's size against the pot before it (`SetMinted.fraction`; null when the event is missing). */
+    fraction: bigint | null;
+    /** Market tokens the set put into the pot, after the fee (`SetMinted.tokens`). */
+    tokens: Amount | null;
+    /** Your fee, in market tokens (`SetMinted.fee`). */
+    fee: Amount | null;
+    /** That fee in the pair asset: what you can earn back (`SetMinted.pairFee`). */
+    pairFee: Amount | null;
+    /** New shares per outcome (`SetMinted.shares`). */
+    shares: bigint[] | null;
+    /** The pieces listed in the same transaction (`OrderCreated`): outcome and order id. */
+    listed: {
+        outcome: number;
+        orderId: bigint;
+    }[];
+}
+interface QuoteReturnSetOptions {
+    /** Whose shares and fee the quote takes. Default: the signer. */
+    user?: Address | null;
+}
+/** `quoteReturnSet`: what returning a set pays. Money in the pair asset, after the sell fee (less what is waived). */
+interface ReturnSetQuote {
+    /** The size returned (1e18 = the whole market); for 'max' the largest your unlocked shares make. */
+    fraction: bigint;
+    /** The set's share of the pot, market tokens. */
+    tokens: Amount;
+    /** Sold in one piece: the sell fee charged (after the waiver), the waiver, and what you receive. */
+    fee: Amount;
+    waived: Amount;
+    pairOut: Amount;
+    /** The slices `returnSet` would use (a large return pays more in slices). */
+    slices: number;
+    /** What you receive with `slices`, after the fee and the waiver. */
+    slicedPairOut: Amount;
+    /** Why `returnSet` would refuse it now ('Sets closed', 'Set shares', 'set too small', 'leaves dust', 'fraction'), or null. */
+    blocked: SetBlock | null;
+}
+interface ReturnSetOptions {
+    /** Sell in 1-25 slices. Default: the recommendation for this size. */
+    slices?: number | null;
+    /** The least pair asset to receive, after the fee (raw, never 0). Default: the quote of the slices sent, less the slippage. */
+    minOut?: bigint | null;
+    slippageBps?: number | null;
+}
+interface ReturnSetResult extends TxResult {
+    fraction: bigint;
+    slices: number;
+    minOut: Amount;
+    /** The set's share of the pot sold (`SetReturned.tokens`; null when the event is missing). */
+    tokens: Amount | null;
+    /** The sell fee charged, after the waiver (`SetReturned.fee`). */
+    fee: Amount | null;
+    waived: Amount | null;
+    /** What you received (`SetReturned.pairOut`). */
+    pairOut: Amount | null;
+    /** Shares returned per outcome (`SetReturned.shares`). */
+    shares: bigint[] | null;
+}
+/** `getEarnBack`: a wallet's set-minting fees on a market and what it has earned back, in the pair asset. */
+interface EarnBackInfo {
+    /** Fees paid minting sets on the market (less what returned sets took back with them). */
+    paid: Amount;
+    /** Collected back from buyers' fees on your sales. */
+    collected: Amount;
+    /** How much more of your buyers' fees you can still be paid on this market. */
+    left: Amount;
+}
+/** A match `findSetMatch` found: pass it to `matchSet`. */
+interface SetMatchPlan {
+    market: Address;
+    /** 'offers': one buy offer per outcome; 'yesNo': a buy offer on one outcome plus an offer against it. */
+    kind: 'offers' | 'yesNo';
+    offerIds: bigint[];
+    bundleIds: bigint[];
+    /** The set's size (1e18 = the whole market). */
+    fraction: bigint;
+    /** What the set costs, in market tokens. */
+    cost: Amount;
+    /** What the pieces pay in, in the pair asset. */
+    pairIn: Amount;
+    /** Market tokens left over for you (an estimate from the quotes; the simulation passed with `minSurplus`). */
+    surplus: Amount;
+    /** `surplus` valued in the pair asset. */
+    surplusValue: Amount;
+    /** The floor `matchSet` sends (raw market tokens, at least 1). */
+    minSurplus: bigint;
+}
+interface FindSetMatchOptions {
+    /** The least market tokens a match must leave you (raw). Default 1: any match that leaves something. */
+    minSurplus?: bigint | null;
+    slippageBps?: number | null;
+}
+interface MatchSetOptions {
+    /** The least market tokens the match must leave you (raw, at least 1). Default: the plan's. */
+    minSurplus?: bigint | null;
+}
+interface MatchSetResult extends TxResult {
+    fraction: bigint;
+    minSurplus: Amount;
+    /** What the set cost (`SetMatched.cost`; null when the event is missing), market tokens. */
+    cost: Amount | null;
+    /** What the pieces paid in (`SetMatched.pairIn`), pair asset. */
+    pairIn: Amount | null;
+    /** What that bought (`SetMatched.tokensIn`), market tokens. */
+    tokensIn: Amount | null;
+    /** What you kept (`SetMatched.surplus`), market tokens. */
+    surplus: Amount | null;
+    /** New shares per outcome (`SetMatched.shares`). */
+    shares: bigint[] | null;
+}
 /**
  * The public prediction-market host: ranked / multi-winner markets resolved by proposal, dispute and vote
  * (`client.marketResolver`). Each market keeps the resolver it was created with. When the seed floor (`getMinSeed`) is 0
@@ -23110,15 +24817,17 @@ declare class PredictionMarketsModule extends MarketsBase {
     constructor(client: BasisClient);
     protected get hostEntry(): Address | undefined;
     /**
-     * Create a public market (see `CreateMarketParams`). BASIS approves each new market: with gating on, an approval is
-     * requested from `client.api.approveMarket` (marketType "public") unless `approval` is passed, verified locally, and
-     * its approved strings are sent verbatim. The seed may be 0 where the floor is 0. Returns the market token address.
+     * Create a public market (see `CreatePublicMarketParams`). Say when betting closes (`endTime`, the event's start is
+     * best) or pass `openEnded: true` for a question with no date; optionally when the result is due (`eventEnd`) and
+     * each answer's own close (`optionCloses`). BASIS approves each new market: with gating on, an approval is requested
+     * from `client.api.approveMarket` (marketType "public") unless `approval` is passed, verified locally, and its
+     * approved values are sent verbatim. The seed may be 0 where the floor is 0. Returns the market token address.
      * An error after the approval that leaves it unused carries it as `approval` (`ErrorWithMarketApproval`): pass it
      * back as `approval` to try again without another review.
      */
-    createMarket(params: CreateMarketParams): Promise<CreateMarketResult>;
+    createMarket(params: CreatePublicMarketParams): Promise<CreateMarketResult>;
     /** `createMarket`, then upload the image (`imageUrl` or `imageFile`, checked first) and register the metadata (with `outcomeArt`, the outcome pictures). */
-    createMarketWithMetadata(params: CreateMarketParams & MarketMetadataOptions): Promise<CreateMarketWithMetadataResult>;
+    createMarketWithMetadata(params: CreatePublicMarketParams & MarketMetadataOptions): Promise<CreateMarketWithMetadataResult>;
     protected minSeedUnits(): Promise<bigint>;
     protected precheckCreateHost(host: Address): Promise<void>;
     protected sendCreate(c: CreateCall): Promise<TxResult>;
@@ -23153,6 +24862,117 @@ declare class PredictionMarketsModule extends MarketsBase {
     getResolverOf(market: Address): Promise<Address>;
     /** The resolver new markets are registered with. */
     getResolver(): Promise<Address>;
+    /**
+     * The market on this (the public) host. A private market is refused with 'Sets closed' (sets, matching and their
+     * earn-back are public only); a market on neither host with 'unknown market'.
+     */
+    private publicMarket;
+    /**
+     * Why sets cannot trade on `market` now, or null: the host paused, the market resolved, open-ended, betting not yet
+     * closed (before `endTime`), the book stopped (a void is possible), or more than 150 outcomes. Rule 'Sets closed'.
+     */
+    private setsBlock;
+    /** Every outcome's shares and cost, and the pot (general pot + every outcome's cost), in market tokens. */
+    private setOutcomes;
+    /** One unit of the market's main: raw pair asset (the smallest listing), and in market tokens (the least a part return leaves). */
+    private mainUnit;
+    /** The input of a set: the market's pair asset (default), its main or the market token ('input' otherwise). */
+    private setInput;
+    /**
+     * What a set bought with `amount` (raw bigint, or a human number/string in the input's decimals) is worth: the market
+     * tokens it converts to, your fee, the set's size and share of the pot, its value at the live price, what the fee and
+     * the price impact cost you (paid in the pair asset), and `blocked` when `mintSet` would refuse it now. `input`: the
+     * market's pair asset (default), its main, or the market token. Public markets only ('Sets closed' for a private one).
+     * Large sets lose more to price impact than several small ones (`largeSet`, `highCost`).
+     */
+    quoteMintSet(market: Address, amount: bigint | number | string, opts?: QuoteMintSetOptions | null): Promise<MintSetQuote>;
+    private mintQuote;
+    /**
+     * Mint a set: the same slice of every outcome, paid with `amount` of `input` (the market's pair asset by default, its
+     * main, or the market token). You pay your fee like a bet and earn it back from your buyers' fees (`getEarnBack`).
+     * With `askPrices`, every new piece is listed for sale in the same transaction (one price per outcome, 0 = keep that
+     * piece). One transaction. Public markets once betting has closed. Refused before the approval: sets not open
+     * ('Sets closed', naming why), a presale token without your wallet on its whitelist ('not whitelisted'), an input other
+     * than those three ('input'), under the minimum bet ('min bet'), an empty market or an outcome that would get no
+     * shares ('set too small'), `askPrices` not one per outcome ('one price per option') or a listed piece worth under one
+     * unit of the market's main at the least the mint can give ('order too small'), an explicit `minTokens` above the
+     * quote ('minTokens'), the balance, a paused pair asset. `minTokens` (the least the set may be worth after the fee)
+     * defaults to the quote less the slippage.
+     */
+    mintSet(market: Address, amount: bigint | number | string, opts?: MintSetOptions | null): Promise<MintSetResult>;
+    /** `user`'s unlocked shares of every outcome (held minus listed). */
+    private unlockedShares;
+    /**
+     * What returning `fraction` of the market (raw, 1e18 = the whole market; or 'max': the largest your unlocked shares
+     * make) pays `user` (default the signer) now, after the sell fee less the part of your own mint fee not earned back
+     * yet: sold in one piece, and in the slices `returnSet` would use. `blocked` says why `returnSet` would refuse it now
+     * ('Sets closed', 'Set shares': not enough unlocked shares of an outcome, 'set too small', 'leaves dust': less than
+     * one unit of the main would stay in the pot, 'fraction'). Public markets only.
+     */
+    quoteReturnSet(market: Address, fraction: bigint | 'max', opts?: QuoteReturnSetOptions | null): Promise<ReturnSetQuote>;
+    /**
+     * A return of `fIn` by `user`: the size ('max' sized from holdings, never from the minted size, and lowered when it
+     * would leave dust), the one-sale quote and why the host would refuse it now.
+     */
+    private returnPlan;
+    /**
+     * A sliced return of `tokens` market tokens by `user`: the slices (given, else the recommendation for that size) and
+     * what they pay after the sell fee and the waiver (the same rule as the one-sale quote).
+     */
+    private slicedReturn;
+    /**
+     * Return a set: `fraction` of every outcome's shares (raw, 1e18 = the whole market; or 'max': the largest your
+     * unlocked shares make, sized from your holdings, never from the minted size) for that share of the pot, sold to the
+     * pair asset in `slices` (1-25; default: the recommendation for the size). Your sell fee comes off, waived up to the
+     * part of your own mint fee you have not earned back. Refused before sending: sets not open ('Sets closed'), a fraction
+     * out of range ('fraction'), not enough unlocked shares of an outcome ('Set shares': cancel listings first), an outcome
+     * with no shares, a part return taking an outcome's last share, or a return paid nothing ('set too small'), a return
+     * leaving less than one unit of the main in the pot ('leaves dust': return a little less, or the whole market), slices
+     * ('slices 1-25'), an explicit `minOut` above the quote ('minOut'), a paused pair asset. `minOut` defaults to the quote
+     * of the slices sent, less the slippage. A 'max' return that a mint by someone else breaks between the read and the
+     * send is sized again once.
+     */
+    returnSet(market: Address, fraction: bigint | 'max', opts?: ReturnSetOptions | null): Promise<ReturnSetResult>;
+    /**
+     * A wallet's (default the signer) set-minting fees on a public market and what it has earned back from its buyers'
+     * fees: `paid`, `collected` and `left` (how much more it can still be paid), in the pair asset. While `left` is above
+     * 0 the fee buyers pay on your sales on that market goes to you, up to `left`.
+     */
+    getEarnBack(market: Address, wallet?: Address | null): Promise<EarnBackInfo>;
+    /**
+     * Look for a set the market's offers make between them, for you to match (`matchSet`): one buy offer on every outcome
+     * (markets of at most 24 outcomes), or a buy offer on one outcome plus an offer against it. Each piece pays its own
+     * price and fee out of its locked money; you pay nothing and keep the market tokens left over. Each outcome takes its
+     * best-priced offer, passing over one too small to make a match that leaves `minSurplus`. Every cover is sized to the
+     * most the pieces' sizes and money pay for (so the smallest piece is used up), checked by a simulation of the match
+     * itself, and halved up to six times when it leaves less than `minSurplus` (default 1: anything). Returns the plan
+     * that leaves the most (valued in the pair asset), or null when none does. Refused when sets are not open ('Sets
+     * closed') or the market token is still in its presale ('Frozen'). Reads every offer of the market.
+     */
+    findSetMatch(market: Address, opts?: FindSetMatchOptions | null): Promise<SetMatchPlan | null>;
+    /**
+     * One sized cover: what it pays in and buys (quotes), the surplus it leaves (at least `minSurplus`), then a simulation
+     * of `matchSet` with the floor it would send and a gas estimate within one transaction. Null when it does not work.
+     */
+    private priceMatch;
+    /** The open offers against outcomes of `market` (bundle offers): id, buyer, outcomes mask, units, price, escrow. */
+    private readBundles;
+    /** Matching needs sets open and a market token past its presale ('Sets closed' / 'Frozen'). */
+    private requireMatchOpen;
+    /**
+     * Match offers into a set (a plan from `findSetMatch`, or your own: `offerIds`, `bundleIds`, `fraction`): together
+     * they must cover every outcome once, at most 24 pieces. Each piece pays its own price and fee out of its locked
+     * money; you pay nothing and keep the market tokens left over, at least `minSurplus` (default the plan's; never under
+     * 1: a match that leaves nothing is refused). Always simulated before sending (the send pipeline simulates; a piece
+     * filled or cancelled meanwhile shows as its reason). Refused before sending: sets not open ('Sets closed'), a
+     * presale token ('Frozen'), a plan that is not one ('plan'), no pieces or more than 24 ('pieces'), a piece twice
+     * ('option twice').
+     */
+    matchSet(market: Address, plan: Pick<SetMatchPlan, 'offerIds' | 'bundleIds' | 'fraction'> & {
+        minSurplus?: bigint | null;
+    }, opts?: MatchSetOptions | null): Promise<MatchSetResult>;
+    /** The reader's address (TrancheReader). */
+    private get readerAddress();
 }
 
 interface CreatePrivateMarketParams extends CreateMarketParams {
@@ -23225,6 +25045,10 @@ interface VoterPanel {
     votingEndsAt: bigint;
     /** The window has run (chain time >= votingEndsAt): `finalize` is open unless the tally needs the creator's tie-break. */
     votingOver: boolean;
+    /** When panel votes open: the results time (`eventEnd` when set, else `endTime`); the creation on an open-ended market. */
+    votesFrom: bigint;
+    /** Panel votes are open now (from `votesFrom` until the market resolves). */
+    votingOpen: boolean;
     resolved: boolean;
     /** Key of the winning ranking (zero when unresolved / INVALID). */
     finalKey: Hex;
@@ -23254,14 +25078,15 @@ declare class PrivateMarketsModule extends MarketsBase {
     protected precheckCreateHost(): Promise<void>;
     protected sendCreate(c: CreateCall): Promise<TxResult>;
     /**
-     * As on chain: invite-only markets need the bettor invited (checked first), then a dated market closes at endTime and
-     * an open-ended one at the first vote. A proposal plays no part here: the panel resolves.
+     * As on chain: invite-only markets need the bettor invited (checked first), then a dated market closes at endTime,
+     * and every market (dated ones too) at its first panel vote. A proposal plays no part here: the panel resolves.
      */
     protected precheckBuyHost(market: Address, md: MarketData, buyer: Address, closed: BuyBlock | null): Promise<BuyBlock | null>;
     /**
      * Cast your ranked vote: `ranking` lists outcomes in finish order (every outcome in a slot below K = the
      * number of payout slices, ties included); `tieMask` bit i ties entry i with entry i-1. An empty ranking votes
-     * INVALID. Voters only, once, after `endTime` (open-ended: any time after creation). Checked first, before any read:
+     * INVALID. Voters only, once, from the market's results time (`eventEnd` when set, else `endTime`; open-ended: any
+     * time after creation). The first vote closes betting, on dated markets too. Checked first, before any read:
      * `ranking` an array ('ranking') of whole numbers 0-255 ('rankingEntry'), and with picks `tieMask` a uint256 bigint
      * ('tieMask'; an empty ranking ignores it).
      */
@@ -23341,6 +25166,8 @@ declare class PrivateMarketsModule extends MarketsBase {
      * `client.api.getWalletRoles(wallet).privateMarkets`.
      */
     getVoterPanel(market: Address): Promise<VoterPanel>;
+    /** When panel votes open on `market`: `eventEnd` when set, else `endTime`; the creation on an open-ended market. */
+    private votesFrom;
     /** Minimum voting time in seconds (15 min): finalize opens this long after the first vote. */
     getVotingWindow(): Promise<bigint>;
 }
@@ -25269,7 +27096,8 @@ declare class BasisClient {
     private compareContracts;
     /**
      * What `user` (default: the signer) can claim now, read from the chain: holder rewards per token, market redemptions,
-     * Up/Down payouts, vesting claimables, vault rewards (the part `claim` pays) and liquidation leftovers (loans,
+     * money still locked in the user's buy offers and offers against outcomes (`offerRefunds`: nothing refunds an open
+     * offer at the result; cancel it to collect), Up/Down payouts, vesting claimables, vault rewards (the part `claim` pays) and liquidation leftovers (loans,
      * leverage positions, vesting loans awaiting settlement, each with its claim deadline), plus the sum per
      * asset. The market / round lists come from the API: pass them in, or leave one out to fetch it (API key; the signer
      * reading itself with only a session uses the /me routes). Holder-reward tokens come from the API with an API key,
@@ -25544,4 +27372,4 @@ declare function classifyError(err: unknown, ctx?: RevertContext | null): BasisC
 /** True if the error's revert reason or custom error name equals `name`. */
 declare function isRevertNamed(err: unknown, name: string): boolean;
 
-export { ADDRESS_KEYS, AGENT_SYNC_ROUTE, AGENT_SYNC_TITLE, type ActionCheck, type ActivityFilterType, type ActivityRow, type ActivityRowType, type AddToRewardsResult, type AddTokensToVestingResult, type AddressBook, type AdvanceRoundOptions, type AdvanceRoundResult, type Agent, type AgentApplied, type AgentConfig, AgentIdentityModule, type AgentList, type AgentLookup, type AgentManifest, AgentOnboardingError, type AgentRegisterResult, type AgentRegistration, type AgentRegistrationRef, type AgentService, type AgentSyncMessageParams, type AgentSyncPayload, AggregatorV3Abi, type AiPluginManifest, type AmmLeg, type Amount, type AmountUnit, type ApiConfig, type ApiConfigContracts, type ApiConfigMain, type ApiConfigPathRule, type ApiConfigRange, ApiCore, type ApiErrorBody, type ApiFeatures, type ApiHost, type ApiKeyInfo, type ApiResponse, type ApiStatus, type ApiVaultPosition, type ApproveMarketParams, AuthApi, type AuthMode, AuthRequiredError, type AutoVested, BASIS_METADATA_KEY, BPS, BUY_BLOCK_REASONS, BaseModule, BasisAPI, BasisApiError, BasisClient, type BasisClientOptions, BasisContractError, BasisError, BasisRpcError, type BatchCreateVestingResult, type BetInputQuote, type BetQuote, type BetRoute, type BondPayout, type BugCategory, type BugReport, type BugReportInput, type BugReportList, type BugReportSubmission, type BugReportsQuery, type BugSeverity, type BugStatus, type BurnResult, type BuyAndStakeResult, type BuyBlock, type BuyBlockReason, type BuyCheck, type BuyOptions, type BuyOrderAmountsOut, type BuyOrderCost, type BuyOrderOptions, type BuyOrderResult, type BuyOrdersOptions, type BuyOrdersResult, type BuyResult, CHAINS, CLAIMABLE_SECTIONS, CLAIM_PERIOD_SECONDS, type CallOptions, type CancelOrderResult, type CandleInterval, type ChainConfig, type ChainKey, type ChangeBeneficiaryOptions, type ChangeBeneficiaryResult, type CheckBuyOptions, type CheckCapsOptions, type ClaimLeverageLiquidationResult, type ClaimRewardsResult, type ClaimVestingResult, type ClaimableSection, type Claimables, type ClaimablesFailure, type CommentRow, ContentApi, type ContentPageOptions, type ContractsJson, type ContractsJsonMain, type CookieMode, type CoreLoan, type CreateCall, type CreateFeedCommentResponse, type CreateFeedPostParams, type CreateFeedPostResponse, type CreateMarketParams, type CreateMarketResult, type CreateMarketWithMetadataResult, type CreatePrivateMarketParams, type CreateTokenParams, type CreateTokenResult, type CreateTokenWithMetadataParams, type CreateTokenWithMetadataResult, type CreateVestingResult, CreditApi, type CrossRoute, type Cursor, type CursorPage, type CursorPageLike, DEFAULT_API_AI_TIMEOUT_MS, DEFAULT_API_TIMEOUT_MS, DEFAULT_API_UPLOAD_TIMEOUT_MS, DEFAULT_CHAIN, DEFAULT_RECEIPT_TIMEOUT_MS, DEFAULT_RPC_TIMEOUT_MS, DEFAULT_SLIPPAGE_BPS, DEFAULT_SYNC_OPTIONS, DEV_SESSION_COOKIE_NAME, type DailyCapCountCategory, type DailyCapEntry, type DailyCapPointCategory, type DecodedKey, type DeleteCommentResult, type DeliveryResult, type DevShareResult, type DisableFreezeResult, DiscoveryApi, type DisputeInfo, type DraftJob, type DraftJobResponse, type DraftJobStart, type DraftJobStatus, type DraftKind, type DraftMarketAnswersParams, type DraftMarketDescriptionParams, type DraftMarketHeadlineParams, type DraftMarketParams, type DraftParamsByKind, type DraftResultByKind, type E18, EMPTY_ADDRESS_BOOK, ERC20Abi, ERROR_MAP, EXPIRED_CLAIM_SCAN_BLOCKS, EcosystemTokenAbi, type EditFeedCommentResponse, type EditFeedPostParams, type EditFeedPostResponse, type EnsureApiKeyOptions, type ErrorWithAvatarUrl, type ErrorWithMarketApproval, type EventArgs, type ExpiredClaim, type ExpiredClaimLookup, type ExtendLeverageResult, type ExtendVestingResult, FEATURES, FactoryAbi, FactoryModule, FactoryTokenAbi, type FeeCooldowns, type FeedComment, type FeedDeleteResponse, type FeedFilterSection, type FeedPage, type FeedPageParams, type FeedPagination, type FeedParams, type FeedPeriod, type FeedPost, type FeedPostSection, type FeedPostThread, type FeedReportResponse, type FeedSection, type FeedSort, type FeedVoteResponse, type FeedVotes, type FeedVotesParams, type FinalizeResult, type FlushResult, type GetClaimablesOptions, type GetExpiredClaimOptions, type GetMarketOrdersOptions, type GetUserLoansOptions, type GetVaultPositionsOptions, type GetVestingsOfOptions, type HolderRewardClaimable, type HopCapCheck, type HopCaps, type HopCapsLeft, HopExecutorAbi, HopExecutorModule, type HopInfo, type HopRoute, type HostKind, type HostMarketData, type HostOptions, type HostRef, type HubClaimLiquidationResult, type HubEcosystem, type HubExtendResult, type HubIncreaseQuote, type HubIncreaseResult, type HubLoanDetails, type HubPartialSellOptions, type HubPartialSellQuote, type HubPartialSellResult, type HubRepayOptions, type HubRepayPreview, type HubRepayResult, type HubRepayWithOptions, type HubRepayWithQuote, type HubRepayWithResult, IMAGE_MAX_BYTES, type ImagePurpose, type IndexedTx, type IndexedTxStatus, KEEP_IF_ZERO_KEYS, KEY_EARLY, KEY_INVALID, KEY_UNRESOLVED, type Leaderboard, type LeaderboardEntry, type LeaderboardParams, LeverageAbi, type LeverageBlock, type LeverageBuyResult, type LeverageEndResult, type LeverageExtensionQuote, type LeverageOptions, type LeveragePartialSellQuote, type LeverageQuote, type LeverageRepayPreview, type LeverageRepayWithQuote, LeverageSimulatorModule, type LiquidationBlock, type LiquidationClaimStatus, type LiquidationClaimable, LiquidationModule, LiquidatorAbi, type ListOrderResult, type ListRoutesOptions, type LiveOutcome, type Loan, type LoanClaim, type LoanEvent, type LoanEventAction, type LoanEventDetails, type LoanEventsParams, type LoanExitQuote, type LoanExitQuoteData, type LoanExitQuoteParams, type LoanExtensionQuote, LoanHubAbi, type LoanQuote, type LoanResult, type LoanSource, type LoanStatus, type LoanTerms, LoansModule, type LoansParams, type LogoutResult, MARKET_APPROVAL_DOMAIN, MARKET_APPROVAL_TYPES, MAX_SYNC_MS, MAX_TIMEOUT_MS, MAX_UINT256, METADATA_MAX_LENGTH, type MainEntry, type MainFilterParams, type MainInfo, MainLensAbi, MainLensModule, type MainRef, MainTokenAbi, type MainsInclude, type MainsList, type MainsListMarket, type MainsListRow, MainsModule, type MainsParams, type ManageVoterResult, type MarketAnswersResult, type MarketApproval, type MarketApprovalGranted, type MarketApprovalRejected, type MarketApprovalResponse, type MarketApprovalSigned, type MarketBuyOptions, type MarketContext, type MarketData, type MarketDescriptionResult, type MarketDetail, type MarketDisableFreezeResult, type MarketDraftRefused, type MarketDraftResult, type MarketEvent, type MarketEventAction, type MarketEventsPage, type MarketEventsParams, type MarketFinal, type MarketHeadlineResult, type MarketHolders, type MarketHoldersParams, type MarketHostFilter, type MarketLive, type MarketMetadataOptions, type MarketMetadataResult, type MarketOdds, type MarketOddsInterval, type MarketOddsParams, type MarketOrder, type MarketOrderBook, type MarketOrdersParams, type MarketOutcomeDetail, type MarketOutcomeOdds, MarketReaderModule, type MarketResolution, type MarketResolutionKind, type MarketResolutionStatus, MarketResolverAbi, MarketResolverModule, type MarketShape, type MarketSizes, type MarketSort, type MarketStatus, type MarketSummary, type MarketTrade, type MarketTradesParams, type MarketType, type MarketUploadError, type MarketWhitelistResult, MarketsApi, MarketsBase, type MarketsPage, type MarketsParams, type MetadataPayload, type MetadataResult, type MinBetInput, MultiUpDownAbi, type MyDailyCaps, type MyProfile, type MyReferrals, type MySocial, type MyXAccount, NO_REASON_HINTS, type NewApiKey, NotDeployedError, type NumberedPageLike, OPTIONAL_ADDRESS_KEYS, OUTCOME_EARLY, OUTCOME_INVALID, OUTCOME_UNRESOLVED, type OffsetPageLike, type OnboardingInfo, type OnboardingSaved, type OnboardingState, type OnboardingStatus, type OnchainReferral, type OnchainReferrals, type OpenLeverage, OracleNotReadyError, type Order, OrderBookModule, type OrderFill, type OrderStatus, type OrdersPage, type OrdersParams, Outcome, type OutcomeInfo, type OutcomeState, PANIC_NAMES, type PageParams, type Pagination, type PanelVoter, PaperAssetAbi, type PaperClaimResult, PaperModule, type PartialLoanSellAmounts, type PartialSellExit, type PartialSellLeverageResult, type PayoutQuote, type PendingSync, type PlatformStats, type PnlPeriod, PredictionMarketsModule, type PriceRow, type PricesList, type PrivateBuyersResult, type PrivateFinalizeResult, PrivateMarketsModule, type PrivateMinSeedOptions, type PrivateVoteResult, type ProfileAction, type ProfileAgent, type ProfileReferralCounts, type ProfileReferrals, type ProfileSocial, type ProjectUpdatePayload, type ProjectUpdateResult, type PublicPersonRef, type PublicProfile, type Query, type QueryValue, type QueueChain, type QueuedTxAction, type QueuedTxMeta, type QuoteBetInputParams, type QuoteBetParams, type QuoteCall, type QuoteRepayLeverageWithOptions, type QuoteRepayLoanWithOptions, type QuoteSwapOptions, REPAY_LEVERAGE_WITH_BUFFER_BPS, ROBINHOOD_ADDRESSES, ROBINHOOD_PAPER_ADDRESSES, RPC_RETRY_COUNT, RPC_RETRY_DELAY_MS, type RankingKeyKind, type RankingResult, type RateLimitInfo, type RawAmount, type RedeemOptions, type RedeemPlan, type RedeemPlanParams, type RedeemResult, type Redeemable, type RedeemableRef, type RedemptionQuote, RedemptionReaderAbi, type ReferralAssetAmount, type ReferralRedirect, ReferralsAbi, ReferralsModule, type RegisterAgentParams, type RemovableSocial, type RemoveWhitelistResult, type RenounceVestingResult, type RepayExtendReborrowResult, type RepayLeverageOptions, type RepayLeverageResult, type RepayLeverageWithOptions, type RepayLeverageWithResult, type RepayOutcome, type RepaySizing, type RepayVestingLoanResult, type RequestKind, type RequestOptions, type ResolverConstants, type ResolverStatus, type ResolverTxResult, type RetryMarketMetadataOptions, type RetryTokenMetadataParams, type RevertContext, type RevertKind, type RewardsInfo, type RpcErrorKind, type RunDraftJobOptions, SESSION_COOKIE_NAME, SYNC_ROUTE, SYNC_SOURCE, type SdkAbiName, type SellOptions, type SessionInfo, type SessionStatus, type SessionSummary, type SessionUpdate, type SetCreatorFeeResult, type SetReferrerResult, type SetRewardsFeeResult, type SetWhitelistedWalletResult, Side, type SideInput, type SignedAgentSyncBody, type SignedAgentSyncParams, SignerUnavailableError, type SiweVerifyResult, type SkippedMarket, type SkippedOrder, type SkippedToken, type SlicedSell, type SlippageKind, SocialApi, type SocialLink, type StatsByMainRow, type StatsFeeFlow, type StatsFees, type StatsFeesGroupBy, type StatsFeesParams, type StatsFeesRow, type StatsHeldPool, type StatsHeldValue, type StatsLeaderboard, type StatsLeaderboardMetric, type StatsLeaderboardParams, type StatsLeaderboardRow, type StatsMains, type StatsMainsRow, type StatsPeriod, type StatsVolumeByPairAsset, type StatsWindow, SwapAbi, type SwapCrossOptions, type SwapCrossResult, type SwapEngine, type SwapKind, type SwapOutsideHop, type SwapQuote, type SwapTax, type SwapTrade, SyncApi, type SyncAuth, SyncEngine, type SyncEvent, type SyncOptions, type SyncResult, type SyncTransactionResponse, type TakeLoanResult, type TallyInfo, TaxesAbi, TaxesModule, type TimeBound, Timeframe, type TokenAmountInput, type TokenCandle, type TokenCandles, type TokenCandlesQuery, type TokenComment, type TokenCommentsQuery, type TokenDetail, type TokenEvent, type TokenEventName, type TokenEvents, type TokenEventsQuery, type TokenFee, type TokenFeeTotal, type TokenFees, type TokenFeesQuery, type TokenFillsQuery, type TokenHistory, type TokenHistoryInterval, type TokenHistoryPoint, type TokenHistoryQuery, type TokenHolder, type TokenHolders, type TokenHoldersQuery, type TokenKind, type TokenMetadataFields, type TokenMetadataResult, type TokenOrderFill, type TokenPredictionStatus, type TokenPriceRow, type TokenPricesList, type TokenReward, type TokenRewardKind, type TokenRewardTotal, type TokenRewards, type TokenRewardsQuery, type TokenSort, type TokenState, type TokenSummary, type TokenTaxInfo, type TokenTrade, type TokenTradeType, type TokenTradesQuery, type TokenUploadError, type TokenWhitelistEntry, type TokenWhitelistQuery, type TokenWhitelistStatus, TokensApi, type TokensQuery, type TradeLegRole, type TradeOptions, type TradeResult, type TradesQuery, TradingModule, TrancheMarketAbi, TrancheMarketPrivateAbi, TrancheReaderAbi, type TransferCreatorRoleResult, type TwitterAuthUrl, type TwitterChallenge, type TwitterLinkResult, TxNotConfirmedError, TxReplacedError, type TxReplacementReason, type TxResult, UNKNOWN_TX_MAX_AGE_MS, type UnlinkSocialResult, type UnlinkablePlatform, type UnstakeOptions, type UpDownActiveBet, UpDownApi, UpDownAsset, type UpDownAssetInfo, type UpDownAssetParam, type UpDownAssetRef, type UpDownAssetRow, type UpDownAssets, type UpDownBetErrorInfo, type UpDownBetOptions, type UpDownBetQuote, type UpDownBetResult, type UpDownBettor, type UpDownCarry, type UpDownClaimOptions, type UpDownClaimRef, type UpDownClaimResult, type UpDownClaimable, type UpDownClaimableBet, type UpDownClaimables, type UpDownHistoryRow, type UpDownLobby, type UpDownLobbyAsset, type UpDownLobbyOptions, type UpDownLobbyTimeframe, type UpDownMinBetInput, type UpDownMinBetOptions, UpDownModule, type UpDownNetBySettle, type UpDownNextRound, type UpDownOutcomeStr, type UpDownPageParams, type UpDownPaid, type UpDownPayoutBySettle, type UpDownPosition, type UpDownQuoteOptions, type UpDownRecord, type UpDownRound, type UpDownRoundBets, type UpDownRoundClaims, type UpDownRoundDetail, type UpDownRoundEndResult, type UpDownRoundRow, type UpDownRoundStatus, type UpDownRoundsList, type UpDownRoundsParams, type UpDownSideBets, type UpDownSideStr, type UpDownStakeByAsset, type UpDownStats, type UpDownStatsParams, type UpDownStatsRow, type UpDownTf, type UpDownTfSlug, type UpDownTimeframeInfo, type UpDownUnclaimed, type UpDownUserBet, type UpdateProfilePayload, type UpdateProfileResult, type UsdE18, type UsdSource, type UsdSourceName, type UserHubLoan, ValidationError, VaultAbi, type VaultAddToLoanQuote, type VaultAddToLoanResult, type VaultBorrowQuote, type VaultBorrowResult, type VaultClaimResult, type VaultClaimable, type VaultCompoundResult, type VaultEvent, type VaultEventAction, type VaultEventsParams, type VaultExtendResult, type VaultExtensionQuote, type VaultHistory, type VaultHistoryBucket, type VaultHistoryInterval, type VaultHistoryParams, type VaultLastLiquidation, type VaultLoan, type VaultLoanOwner, type VaultLoanOwnerOptions, VaultModule, type VaultOptions, type VaultPosition, type VaultPositions, type VaultRepayResult, type VaultStakeResult, type VaultSummary, type VaultTotals, type VaultUnstakeResult, type VaultUserOptions, type VerifiedTweet, type VerifyMarketApprovalParams, type VerifyResult, type VerifyTweetResponse, VestingAbi, type VestingClaimable, type VestingDetails, type VestingEcosystem, type VestingEvent, type VestingEventAction, type VestingEventRole, type VestingEventsParams, type VestingLoan, type VestingLoanQuote, type VestingLoanResult, VestingModule, type VestingReborrowQuote, type VestingRole, VestingTimeUnit, type VestingTimeUnitInput, type VestingTimeUnitValue, type VoterKey, type VoterPanel, type WalletActivityParams, WalletApi, type WalletCostBasisToken, type WalletEarningRow, type WalletEarnings, type WalletFeeRow, type WalletFeedParams, type WalletFees, type WalletFeesParams, type WalletFollow, type WalletFollows, type WalletHolding, type WalletLegRole, type WalletLegRoleFilter, type WalletLoanLine, type WalletMarket, type WalletMarketsPage, type WalletMarketsParams, type WalletPageParams, type WalletPairBalance, type WalletPnl, type WalletPnlParams, type WalletPnlPart, type WalletPnlPosition, type WalletPortfolio, type WalletPredictionLine, type WalletProjectMarket, type WalletProjectToken, type WalletProjects, type WalletProjectsPagination, type WalletReferrals, type WalletReferralsParams, WalletRequiredError, type WalletRoles, type WalletSummary, type WalletTransaction, type WalletTransactionType, type WalletTransactionsParams, type WalletUpDownStake, type WalletUsdTotal, type WalletVaultLine, type WalletVesting, type WalletVestingLine, type WalletWindowParams, type WhitelistStatus, type WithSessionCookie, type WriteRequest, ZERO_ADDRESS, addMissingEventWarning, addressBookFromContractsJson, buildAgentMetadataUri, buildAgentSyncMessage, checkQueuedTx, checkText, classifyError, contractsFlagMismatch, decodeEvents, decodeRankingKey, decodeRevert, decodeRevertData, deliverAgentSignedSync, deliverAgentSync, deliverSync, detectCookieMode, estimatePartialSell, flushSyncQueueFile, getPartialLoanSellAmounts, isBasisAgentUri, isBasisRegistration, isRevertNamed, isZeroAddress, lookupHint, mainAmount, marketContentHash, maskApiKey, maxWithSlippage, mergeAddressBook, minWithSlippage, missingEventWarning, noReasonHint, normalizeRanking, optUint, pairAmount, parseAgentMetadataUri, parseAmount, quotePartialSell, rankingKey, readCoreLoan, readSyncQueueFile, resolveChain, resolveSyncOptions, robinhood, rpcErrorKind, sizeRepayWith, sniffImage, toAddress, toAmount, toBool, toUint, validateRanking, validateSlippageBps, validateTieMask, verifyMarketApproval, winner };
+export { ADDRESS_KEYS, AGENT_SYNC_ROUTE, AGENT_SYNC_TITLE, type ActionCheck, type ActivityFilterType, type ActivityRow, type ActivityRowType, type AddToRewardsResult, type AddTokensToVestingResult, type AddressBook, type AdvanceRoundOptions, type AdvanceRoundResult, type AgainstOffer, type Agent, type AgentApplied, type AgentConfig, AgentIdentityModule, type AgentList, type AgentLookup, type AgentManifest, AgentOnboardingError, type AgentRegisterResult, type AgentRegistration, type AgentRegistrationRef, type AgentService, type AgentSyncMessageParams, type AgentSyncPayload, AggregatorV3Abi, type AiPluginManifest, type AmmLeg, type Amount, type AmountUnit, type ApiConfig, type ApiConfigContracts, type ApiConfigMain, type ApiConfigPathRule, type ApiConfigRange, ApiCore, type ApiErrorBody, type ApiFeatures, type ApiHost, type ApiKeyInfo, type ApiResponse, type ApiStatus, type ApiVaultPosition, type ApproveMarketParams, AuthApi, type AuthMode, AuthRequiredError, type AutoVested, BASIS_METADATA_KEY, BPS, BUY_BLOCK_REASONS, BaseModule, BasisAPI, BasisApiError, BasisClient, type BasisClientOptions, BasisContractError, BasisError, BasisRpcError, type BatchCreateVestingResult, type BetInputQuote, type BetQuote, type BetRoute, type BondPayout, type BookPrice, type BugCategory, type BugReport, type BugReportInput, type BugReportList, type BugReportSubmission, type BugReportsQuery, type BugSeverity, type BugStatus, type BurnResult, type BuyAndStakeResult, type BuyBlock, type BuyBlockReason, type BuyCheck, type BuyOffer, type BuyOptions, type BuyOrderAmountsOut, type BuyOrderCost, type BuyOrderOptions, type BuyOrderResult, type BuyOrdersOptions, type BuyOrdersResult, type BuyResult, CHAINS, CLAIMABLE_SECTIONS, CLAIM_PERIOD_SECONDS, type CallOptions, type CancelAgainstOfferResult, type CancelBuyOfferResult, type CancelOrderResult, type CandleInterval, type ChainConfig, type ChainKey, type ChangeBeneficiaryOptions, type ChangeBeneficiaryResult, type CheckBuyOptions, type CheckCapsOptions, type ClaimLeverageLiquidationResult, type ClaimRewardsResult, type ClaimVestingResult, type ClaimableSection, type Claimables, type ClaimablesFailure, type CommentRow, ContentApi, type ContentPageOptions, type ContractsJson, type ContractsJsonMain, type CookieMode, type CoreLoan, type CreateCall, type CreateFeedCommentResponse, type CreateFeedPostParams, type CreateFeedPostResponse, type CreateMarketParams, type CreateMarketResult, type CreateMarketWithMetadataResult, type CreatePrivateMarketParams, type CreatePublicMarketParams, type CreateTokenParams, type CreateTokenResult, type CreateTokenWithMetadataParams, type CreateTokenWithMetadataResult, type CreateVestingResult, CreditApi, type CrossRoute, type Cursor, type CursorPage, type CursorPageLike, DEFAULT_API_AI_TIMEOUT_MS, DEFAULT_API_TIMEOUT_MS, DEFAULT_API_UPLOAD_TIMEOUT_MS, DEFAULT_CHAIN, DEFAULT_RECEIPT_TIMEOUT_MS, DEFAULT_RPC_TIMEOUT_MS, DEFAULT_SLIPPAGE_BPS, DEFAULT_SYNC_OPTIONS, DEV_SESSION_COOKIE_NAME, type DailyCapCountCategory, type DailyCapEntry, type DailyCapPointCategory, type DecodedKey, type DeleteCommentResult, type DeliveryResult, type DevShareResult, type DisableFreezeResult, DiscoveryApi, type DisputeInfo, type DraftJob, type DraftJobResponse, type DraftJobStart, type DraftJobStatus, type DraftKind, type DraftMarketAnswersParams, type DraftMarketDescriptionParams, type DraftMarketHeadlineParams, type DraftMarketParams, type DraftParamsByKind, type DraftResultByKind, type E18, EMPTY_ADDRESS_BOOK, ERC20Abi, ERROR_MAP, EXPIRED_CLAIM_SCAN_BLOCKS, type EarnBackInfo, EcosystemTokenAbi, type EditFeedCommentResponse, type EditFeedPostParams, type EditFeedPostResponse, type EnsureApiKeyOptions, type ErrorWithAvatarUrl, type ErrorWithMarketApproval, type EventArgs, type ExpiredClaim, type ExpiredClaimLookup, type ExtendLeverageResult, type ExtendVestingResult, FEATURES, FactoryAbi, FactoryModule, FactoryTokenAbi, type FeeCooldowns, type FeedComment, type FeedDeleteResponse, type FeedFilterSection, type FeedPage, type FeedPageParams, type FeedPagination, type FeedParams, type FeedPeriod, type FeedPost, type FeedPostSection, type FeedPostThread, type FeedReportResponse, type FeedSection, type FeedSort, type FeedVoteResponse, type FeedVotes, type FeedVotesParams, type FinalizeResult, type FindSetMatchOptions, type FlushResult, type GetAgainstOffersOptions, type GetBuyOffersOptions, type GetClaimablesOptions, type GetExpiredClaimOptions, type GetMarketOrdersOptions, type GetUserLoansOptions, type GetVaultPositionsOptions, type GetVestingsOfOptions, type HolderRewardClaimable, type HopCapCheck, type HopCaps, type HopCapsLeft, HopExecutorAbi, HopExecutorModule, type HopInfo, type HopRoute, type HostKind, type HostMarketData, type HostOptions, type HostRef, type HubClaimLiquidationResult, type HubEcosystem, type HubExtendResult, type HubIncreaseQuote, type HubIncreaseResult, type HubLoanDetails, type HubPartialSellOptions, type HubPartialSellQuote, type HubPartialSellResult, type HubRepayOptions, type HubRepayPreview, type HubRepayResult, type HubRepayWithOptions, type HubRepayWithQuote, type HubRepayWithResult, IMAGE_MAX_BYTES, type ImagePurpose, type IndexedTx, type IndexedTxStatus, KEEP_IF_ZERO_KEYS, KEY_EARLY, KEY_INVALID, KEY_UNRESOLVED, type Leaderboard, type LeaderboardEntry, type LeaderboardParams, LeverageAbi, type LeverageBlock, type LeverageBuyResult, type LeverageEndResult, type LeverageExtensionQuote, type LeverageOptions, type LeveragePartialSellQuote, type LeverageQuote, type LeverageRepayPreview, type LeverageRepayWithQuote, LeverageSimulatorModule, type LiquidationBlock, type LiquidationClaimStatus, type LiquidationClaimable, LiquidationModule, LiquidatorAbi, type ListOrderResult, type ListRoutesOptions, type LiveOutcome, type Loan, type LoanClaim, type LoanEvent, type LoanEventAction, type LoanEventDetails, type LoanEventsParams, type LoanExitQuote, type LoanExitQuoteData, type LoanExitQuoteParams, type LoanExtensionQuote, LoanHubAbi, type LoanQuote, type LoanResult, type LoanSource, type LoanStatus, type LoanTerms, LoansModule, type LoansParams, type LogoutResult, MARKET_APPROVAL_DOMAIN, MARKET_APPROVAL_TYPES, MAX_MATCH_PIECES, MAX_SET_OUTCOMES, MAX_SWEEP_ORDERS, MAX_SYNC_MS, MAX_TIMEOUT_MS, MAX_UINT256, METADATA_MAX_LENGTH, type MainEntry, type MainFilterParams, type MainInfo, MainLensAbi, MainLensModule, type MainRef, MainTokenAbi, type MainsInclude, type MainsList, type MainsListMarket, type MainsListRow, MainsModule, type MainsParams, type ManageVoterResult, type MarketAnswersResult, type MarketApproval, type MarketApprovalGranted, type MarketApprovalRejected, type MarketApprovalResponse, type MarketApprovalSigned, type MarketBuyOptions, type MarketContext, type MarketData, type MarketDescriptionResult, type MarketDetail, type MarketDisableFreezeResult, type MarketDraftRefused, type MarketDraftResult, type MarketEvent, type MarketEventAction, type MarketEventsPage, type MarketEventsParams, type MarketFinal, type MarketHeadlineResult, type MarketHolders, type MarketHoldersParams, type MarketHostFilter, type MarketLive, type MarketMetadataOptions, type MarketMetadataResult, type MarketOdds, type MarketOddsInterval, type MarketOddsParams, type MarketOrder, type MarketOrderBook, type MarketOrdersParams, type MarketOutcomeDetail, type MarketOutcomeOdds, MarketReaderModule, type MarketResolution, type MarketResolutionKind, type MarketResolutionStatus, MarketResolverAbi, MarketResolverModule, type MarketShape, type MarketSizes, type MarketSort, type MarketStatus, type MarketSummary, type MarketTimes, type MarketTimesInfo, type MarketTrade, type MarketTradesParams, type MarketType, type MarketUploadError, type MarketWhitelistResult, MarketsApi, MarketsBase, type MarketsPage, type MarketsParams, type MatchSetOptions, type MatchSetResult, type MetadataPayload, type MetadataResult, type MinBetInput, type MintSetOptions, type MintSetQuote, type MintSetResult, MultiUpDownAbi, type MyDailyCaps, type MyProfile, type MyReferrals, type MySocial, type MyXAccount, NO_REASON_HINTS, type NewApiKey, NotDeployedError, type NumberedPageLike, OPTIONAL_ADDRESS_KEYS, OUTCOME_EARLY, OUTCOME_INVALID, OUTCOME_UNRESOLVED, type OffsetPageLike, type OnboardingInfo, type OnboardingSaved, type OnboardingState, type OnboardingStatus, type OnchainReferral, type OnchainReferrals, type OpenLeverage, OracleNotReadyError, type Order, OrderBookModule, type OrderFill, type OrderStatus, type OrdersPage, type OrdersParams, Outcome, type OutcomeInfo, type OutcomeState, PANIC_NAMES, type PageParams, type Pagination, type PanelVoter, PaperAssetAbi, type PaperClaimResult, PaperModule, type PartialLoanSellAmounts, type PartialSellExit, type PartialSellLeverageResult, type PayoutQuote, type PendingSync, type PlaceBuyOfferResult, type PlatformStats, type PnlPeriod, type PotentialPayout, type PotentialPayoutOptions, PredictionMarketsModule, type PriceRow, type PricesList, type PrivateBuyersResult, type PrivateFinalizeResult, PrivateMarketsModule, type PrivateMinSeedOptions, type PrivateVoteResult, type ProfileAction, type ProfileAgent, type ProfileReferralCounts, type ProfileReferrals, type ProfileSocial, type ProjectUpdatePayload, type ProjectUpdateResult, type PublicPersonRef, type PublicProfile, type Query, type QueryValue, type QueueChain, type QueuedTxAction, type QueuedTxMeta, type QuoteBetInputParams, type QuoteBetParams, type QuoteCall, type QuoteMintSetOptions, type QuoteRepayLeverageWithOptions, type QuoteRepayLoanWithOptions, type QuoteReturnSetOptions, type QuoteSwapOptions, REPAY_LEVERAGE_WITH_BUFFER_BPS, RESULT_ANY_TIME, ROBINHOOD_ADDRESSES, ROBINHOOD_PAPER_ADDRESSES, RPC_RETRY_COUNT, RPC_RETRY_DELAY_MS, type RankingKeyKind, type RankingResult, type RateLimitInfo, type RawAmount, type RedeemOptions, type RedeemPlan, type RedeemPlanParams, type RedeemResult, type Redeemable, type RedeemableRef, type RedemptionQuote, RedemptionReaderAbi, type ReferralAssetAmount, type ReferralRedirect, ReferralsAbi, ReferralsModule, type RegisterAgentParams, type RemovableSocial, type RemoveWhitelistResult, type RenounceVestingResult, type RepayExtendReborrowResult, type RepayLeverageOptions, type RepayLeverageResult, type RepayLeverageWithOptions, type RepayLeverageWithResult, type RepayOutcome, type RepaySizing, type RepayVestingLoanResult, type RepriceChange, type RepriceOrdersResult, type RepricePassedReason, type RequestKind, type RequestOptions, type ResolverConstants, type ResolverStatus, type ResolverTxResult, type RetryMarketMetadataOptions, type RetryTokenMetadataParams, type ReturnSetOptions, type ReturnSetQuote, type ReturnSetResult, type RevertContext, type RevertKind, type RewardsInfo, type RpcErrorKind, type RunDraftJobOptions, SESSION_COOKIE_NAME, SHARED_CREATE_MARKET_KEY_MAP, SYNC_ROUTE, SYNC_SOURCE, type SdkAbiName, type SellOptions, type SessionInfo, type SessionStatus, type SessionSummary, type SessionUpdate, type SetBlock, type SetCreatorFeeResult, type SetMatchPlan, type SetReferrerResult, type SetRewardsFeeResult, type SetWhitelistedWalletResult, Side, type SideInput, type SignedAgentSyncBody, type SignedAgentSyncParams, SignerUnavailableError, type SiweVerifyResult, type SkippedMarket, type SkippedOrder, type SkippedToken, type SlicedSell, type SlippageKind, SocialApi, type SocialLink, type StatsByMainRow, type StatsFeeFlow, type StatsFees, type StatsFeesGroupBy, type StatsFeesParams, type StatsFeesRow, type StatsHeldPool, type StatsHeldValue, type StatsLeaderboard, type StatsLeaderboardMetric, type StatsLeaderboardParams, type StatsLeaderboardRow, type StatsMains, type StatsMainsRow, type StatsPeriod, type StatsVolumeByPairAsset, type StatsWindow, SwapAbi, type SwapCrossOptions, type SwapCrossResult, type SwapEngine, type SwapKind, type SwapOutsideHop, type SwapQuote, type SwapTax, type SwapTrade, SyncApi, type SyncAuth, SyncEngine, type SyncEvent, type SyncOptions, type SyncResult, type SyncTransactionResponse, type TakeLoanResult, type TallyInfo, TaxesAbi, TaxesModule, type TimeBound, Timeframe, type TokenAmountInput, type TokenCandle, type TokenCandles, type TokenCandlesQuery, type TokenComment, type TokenCommentsQuery, type TokenDetail, type TokenEvent, type TokenEventName, type TokenEvents, type TokenEventsQuery, type TokenFee, type TokenFeeTotal, type TokenFees, type TokenFeesQuery, type TokenFillsQuery, type TokenHistory, type TokenHistoryInterval, type TokenHistoryPoint, type TokenHistoryQuery, type TokenHolder, type TokenHolders, type TokenHoldersQuery, type TokenKind, type TokenMetadataFields, type TokenMetadataResult, type TokenOrderFill, type TokenPredictionStatus, type TokenPriceRow, type TokenPricesList, type TokenReward, type TokenRewardKind, type TokenRewardTotal, type TokenRewards, type TokenRewardsQuery, type TokenSort, type TokenState, type TokenSummary, type TokenTaxInfo, type TokenTrade, type TokenTradeType, type TokenTradesQuery, type TokenUploadError, type TokenWhitelistEntry, type TokenWhitelistQuery, type TokenWhitelistStatus, TokensApi, type TokensQuery, type TradeLegRole, type TradeOptions, type TradeResult, type TradesQuery, TradingModule, TrancheMarketAbi, TrancheMarketPrivateAbi, TrancheReaderAbi, type TransferCreatorRoleResult, type TwitterAuthUrl, type TwitterChallenge, type TwitterLinkResult, TxNotConfirmedError, TxReplacedError, type TxReplacementReason, type TxResult, UNKNOWN_TX_MAX_AGE_MS, type UnlinkSocialResult, type UnlinkablePlatform, type UnstakeOptions, type UpDownActiveBet, UpDownApi, UpDownAsset, type UpDownAssetInfo, type UpDownAssetParam, type UpDownAssetRef, type UpDownAssetRow, type UpDownAssets, type UpDownBetErrorInfo, type UpDownBetOptions, type UpDownBetQuote, type UpDownBetResult, type UpDownBettor, type UpDownCarry, type UpDownClaimOptions, type UpDownClaimRef, type UpDownClaimResult, type UpDownClaimable, type UpDownClaimableBet, type UpDownClaimables, type UpDownHistoryRow, type UpDownLobby, type UpDownLobbyAsset, type UpDownLobbyOptions, type UpDownLobbyTimeframe, type UpDownMinBetInput, type UpDownMinBetOptions, UpDownModule, type UpDownNetBySettle, type UpDownNextRound, type UpDownOutcomeStr, type UpDownPageParams, type UpDownPaid, type UpDownPayoutBySettle, type UpDownPosition, type UpDownQuoteOptions, type UpDownRecord, type UpDownRound, type UpDownRoundBets, type UpDownRoundClaims, type UpDownRoundDetail, type UpDownRoundEndResult, type UpDownRoundRow, type UpDownRoundStatus, type UpDownRoundsList, type UpDownRoundsParams, type UpDownSideBets, type UpDownSideStr, type UpDownStakeByAsset, type UpDownStats, type UpDownStatsParams, type UpDownStatsRow, type UpDownTf, type UpDownTfSlug, type UpDownTimeframeInfo, type UpDownUnclaimed, type UpDownUserBet, type UpdateProfilePayload, type UpdateProfileResult, type UsdE18, type UsdSource, type UsdSourceName, type UserHubLoan, ValidationError, VaultAbi, type VaultAddToLoanQuote, type VaultAddToLoanResult, type VaultBorrowQuote, type VaultBorrowResult, type VaultClaimResult, type VaultClaimable, type VaultCompoundResult, type VaultEvent, type VaultEventAction, type VaultEventsParams, type VaultExtendResult, type VaultExtensionQuote, type VaultHistory, type VaultHistoryBucket, type VaultHistoryInterval, type VaultHistoryParams, type VaultLastLiquidation, type VaultLoan, type VaultLoanOwner, type VaultLoanOwnerOptions, VaultModule, type VaultOptions, type VaultPosition, type VaultPositions, type VaultRepayResult, type VaultStakeResult, type VaultSummary, type VaultTotals, type VaultUnstakeResult, type VaultUserOptions, type VerifiedTweet, type VerifyMarketApprovalParams, type VerifyResult, type VerifyTweetResponse, VestingAbi, type VestingClaimable, type VestingDetails, type VestingEcosystem, type VestingEvent, type VestingEventAction, type VestingEventRole, type VestingEventsParams, type VestingLoan, type VestingLoanQuote, type VestingLoanResult, VestingModule, type VestingReborrowQuote, type VestingRole, VestingTimeUnit, type VestingTimeUnitInput, type VestingTimeUnitValue, type VoterKey, type VoterPanel, type WalletActivityParams, WalletApi, type WalletCostBasisToken, type WalletEarningRow, type WalletEarnings, type WalletFeeRow, type WalletFeedParams, type WalletFees, type WalletFeesParams, type WalletFollow, type WalletFollows, type WalletHolding, type WalletLegRole, type WalletLegRoleFilter, type WalletLoanLine, type WalletMarket, type WalletMarketsPage, type WalletMarketsParams, type WalletPageParams, type WalletPairBalance, type WalletPnl, type WalletPnlParams, type WalletPnlPart, type WalletPnlPosition, type WalletPortfolio, type WalletPredictionLine, type WalletProjectMarket, type WalletProjectToken, type WalletProjects, type WalletProjectsPagination, type WalletReferrals, type WalletReferralsParams, WalletRequiredError, type WalletRoles, type WalletSummary, type WalletTransaction, type WalletTransactionType, type WalletTransactionsParams, type WalletUpDownStake, type WalletUsdTotal, type WalletVaultLine, type WalletVesting, type WalletVestingLine, type WalletWindowParams, type WhitelistStatus, type WithSessionCookie, type WriteRequest, ZERO_ADDRESS, addMissingEventWarning, addressBookFromContractsJson, buildAgentMetadataUri, buildAgentSyncMessage, canonicalMarketTimes, checkQueuedTx, checkText, classifyError, contractsFlagMismatch, decodeEvents, decodeRankingKey, decodeRevert, decodeRevertData, deliverAgentSignedSync, deliverAgentSync, deliverSync, detectCookieMode, estimatePartialSell, flushSyncQueueFile, getPartialLoanSellAmounts, isBasisAgentUri, isBasisRegistration, isRevertNamed, isZeroAddress, lookupHint, mainAmount, marketContentHash, maskApiKey, maxWithSlippage, mergeAddressBook, minWithSlippage, missingEventWarning, noReasonHint, normalizeRanking, optUint, pairAmount, parseAgentMetadataUri, parseAmount, quotePartialSell, rankingKey, readCoreLoan, readSyncQueueFile, resolveChain, resolveSyncOptions, robinhood, rpcErrorKind, sizeRepayWith, sniffImage, toAddress, toAmount, toBool, toUint, validateRanking, validateSlippageBps, validateTieMask, verifyMarketApproval, winner };

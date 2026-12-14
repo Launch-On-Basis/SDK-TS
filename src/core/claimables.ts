@@ -1,7 +1,7 @@
 import { type Address, isAddress } from 'viem';
 import type { BasisClient } from '../BasisClient';
 import type { WalletMarket, WalletMarketsParams } from '../api/markets';
-import { FactoryAbi, FactoryTokenAbi, MainTokenAbi } from '../abis';
+import { FactoryAbi, FactoryTokenAbi, MainTokenAbi, TrancheMarketAbi } from '../abis';
 import { isZeroAddress } from '../config/addresses';
 import { type AmountOf, mainAmountOf, pairAmountOf } from './amounts';
 import { ValidationError } from './errors';
@@ -15,8 +15,10 @@ import type { UpDownClaimables, UpDownClaimRef } from '../modules/UpDown';
 import type { WalletVesting } from '../modules/Vesting';
 
 /** `getClaimables` sections, in result order. */
-export type ClaimableSection = 'holderRewards' | 'markets' | 'upDown' | 'vesting' | 'vault' | 'liquidations';
-export const CLAIMABLE_SECTIONS: readonly ClaimableSection[] = ['holderRewards', 'markets', 'upDown', 'vesting', 'vault', 'liquidations'];
+export type ClaimableSection = 'holderRewards' | 'markets' | 'offerRefunds' | 'upDown' | 'vesting' | 'vault' | 'liquidations';
+export const CLAIMABLE_SECTIONS: readonly ClaimableSection[] = ['holderRewards', 'markets', 'offerRefunds', 'upDown', 'vesting', 'vault', 'liquidations'];
+/** Offers read per multicall in the offer-refund scan. */
+const OFFER_PAGE = 200;
 
 /** A liquidation leftover still unclaimed more than 365 days after the liquidation can be taken. */
 const CLAIM_PERIOD = 365n * 86_400n;
@@ -47,6 +49,12 @@ export interface GetClaimablesOptions {
    * (`api.getWalletMarkets`, every page).
    */
   markets?: (Address | RedeemableRef)[] | null;
+  /**
+   * Markets to check for money still locked in the wallet's buy offers and offers against outcomes (resolved or not;
+   * same entries as `markets`). Default: `markets` when it is given, else every market of the wallet
+   * (`api.getWalletMarkets`, every page, any status).
+   */
+  offerMarkets?: (Address | RedeemableRef)[] | null;
   /** Up/Down rounds to quote. Default: `claimableBets` of the wallet's Up/Down record on this chain's Up/Down contract. */
   upDownRounds?: UpDownClaimRef[] | null;
   /**
@@ -55,7 +63,26 @@ export interface GetClaimablesOptions {
    */
   loanHubs?: Address[] | null;
 }
-const GET_CLAIMABLES_KEYS = optionKeys<GetClaimablesOptions>({ tokens: true, markets: true, upDownRounds: true, loanHubs: true });
+const GET_CLAIMABLES_KEYS = optionKeys<GetClaimablesOptions>({ tokens: true, markets: true, offerMarkets: true, upDownRounds: true, loanHubs: true });
+
+/**
+ * Money still locked in one of the wallet's offers, on any market, resolved or not: nothing refunds an open offer at
+ * the result, so it is collected by cancelling it. A buy offer: `orderBook.cancelBuyOffer(market, id)`; an offer
+ * against outcomes: `orderBook.cancelAgainstOffer(market, id)`.
+ */
+export interface OfferRefundClaimable {
+  market: Address;
+  host: Address;
+  /** 'buyOffer': shares of one outcome; 'againstOffer': an offer against outcomes (a payout if any other outcome wins). */
+  kind: 'buyOffer' | 'againstOffer';
+  id: bigint;
+  /** The outcomes it buys: one for a buy offer; every outcome but the ones it is against, for an offer against. */
+  outcomes: number[];
+  /** Still taking sales (cancelling also stops it); false: done, with money its fills did not use. */
+  active: boolean;
+  /** What a cancel returns now, in the market's pair asset. */
+  refund: Amount;
+}
 
 /** Holder rewards claimable on one factory token (`factory.claimRewards(token)`), in the token's pair asset. */
 export interface HolderRewardClaimable {
@@ -160,6 +187,8 @@ export interface Claimables {
   markets: Redeemable[];
   /** Markets that could not be placed (unknown host or market), not read. */
   skippedMarkets: SkippedMarket[];
+  /** Money still locked in the wallet's buy offers and offers against outcomes (`offerMarkets`), refund > 0 only. */
+  offerRefunds: OfferRefundClaimable[];
   /** `updown.getClaimable` over the rounds (every round given; a 0 payout = not quotable now). */
   upDown: UpDownClaimables;
   /** `vesting.getVestingsOf(user, { role: 'beneficiary' })` with `claimable > 0`. */
@@ -169,7 +198,7 @@ export interface Claimables {
   /** Liquidation leftovers: loans, leverage positions, then vesting loans awaiting settlement. */
   liquidations: LiquidationClaimable[];
   /**
-   * Sum per asset, first-seen order, non-zero only: holder rewards, market `pairPayout`, Up/Down payouts, vesting
+   * Sum per asset, first-seen order, non-zero only: holder rewards, market `pairPayout`, offer refunds, Up/Down payouts, vesting
    * claimables, vault `claimable`, and loan / leverage leftovers (vesting-loan leftovers return to their schedule
    * and are not counted). Each asset keeps its own decimals and unit ('pairAsset' for a main's pair asset, 'main' for a
    * main, 'token' for any other token: the rule of write results, used by every section).
@@ -311,6 +340,44 @@ function marketRef(m: unknown, i: number): Address | RedeemableRef {
   return { market, host: h === 'public' || h === 'private' ? h : toAddress(h, 'host') };
 }
 
+/**
+ * The wallet's offers with money still in them on `market` (`host` from the address book): buy offers on either host,
+ * offers against outcomes on the public host. Paged multicalls over every id.
+ */
+async function readOfferRefunds(client: BasisClient, who: Address, market: Address, host: Address, kind: 'public' | 'private'): Promise<OfferRefundClaimable[]> {
+  const pc = client.publicClient;
+  const [md, nextBuy, nextBundle] = await Promise.all([
+    pc.readContract({ address: host, abi: TrancheMarketAbi, functionName: 'getMarketData', args: [market] }),
+    pc.readContract({ address: host, abi: TrancheMarketAbi, functionName: 'nextBuyOfferId', args: [market] }),
+    kind === 'public' ? pc.readContract({ address: host, abi: TrancheMarketAbi, functionName: 'nextBundleOfferId', args: [market] }) : Promise.resolve(0n),
+  ]);
+  const pairOf = pairAmountOf(await client.mains.get(md.ecosystem));
+  const n = kind === 'public' ? Number(await pc.readContract({ address: host, abi: TrancheMarketAbi, functionName: 'getNumOutcomes', args: [market] })) : 0;
+  const out: OfferRefundClaimable[] = [];
+  const scan = async (next: bigint, fn: 'marketBuyOffers' | 'marketBundleOffers', row: (id: bigint, r: readonly unknown[]) => void) => {
+    for (let start = 0n; start < next; start += BigInt(OFFER_PAGE)) {
+      const end = start + BigInt(OFFER_PAGE) < next ? start + BigInt(OFFER_PAGE) : next;
+      const ids: bigint[] = [];
+      for (let id = start; id < end; id++) ids.push(id);
+      const rows = await multicall(client, ids.map((id): MulticallRead => ({
+        address: host, abi: TrancheMarketAbi, functionName: fn, args: [market, id], contract: kind === 'public' ? 'TrancheMarket' : 'TrancheMarketPrivate',
+      })));
+      ids.forEach((id, i) => row(id, rows[i] as readonly unknown[]));
+    }
+  };
+  await scan(nextBuy, 'marketBuyOffers', (id, r) => {
+    const [buyer, outcomeId, active, , , escrow] = r as readonly [Address, number, boolean, bigint, bigint, bigint];
+    if (eq(buyer, who) && escrow > 0n) out.push({ market, host, kind: 'buyOffer', id, outcomes: [Number(outcomeId)], active, refund: pairOf(escrow) });
+  });
+  await scan(nextBundle, 'marketBundleOffers', (id, r) => {
+    const [buyer, active, mask, , , escrow] = r as readonly [Address, boolean, bigint, bigint, bigint, bigint];
+    if (!eq(buyer, who) || escrow === 0n) return;
+    const outcomes = Array.from({ length: n }, (_, i) => i).filter((i) => ((mask >> BigInt(i)) & 1n) === 1n);
+    out.push({ market, host, kind: 'againstOffer', id, outcomes, active, refund: pairOf(escrow) });
+  });
+  return out;
+}
+
 /** Implementation of `BasisClient.getClaimables` (see there). */
 export async function getClaimables(client: BasisClient, user: Address | undefined, opts: GetClaimablesOptions | null = {}): Promise<Claimables> {
   const o: GetClaimablesOptions = optsOf(opts, GET_CLAIMABLES_KEYS);
@@ -318,6 +385,7 @@ export async function getClaimables(client: BasisClient, user: Address | undefin
   if (!who) throw new ValidationError('user', 'Pass the wallet to read: the client has no signer.');
   const givenTokens = givenList(o.tokens, 'tokens', 'token addresses')?.map((t) => toAddress(t, 'tokens'));
   const givenMarkets = givenList(o.markets, 'markets', 'markets')?.map(marketRef);
+  const givenOfferMarkets = givenList(o.offerMarkets, 'offerMarkets', 'markets')?.map(marketRef) ?? givenMarkets;
   const givenRounds = givenList(o.upDownRounds, 'upDownRounds', 'rounds');
   const hubs = (givenList(o.loanHubs, 'loanHubs', 'loan hub addresses') ?? []).map((h) => {
     const a = toAddress(h, 'loanHubs');
@@ -439,6 +507,45 @@ export async function getClaimables(client: BasisClient, user: Address | undefin
     };
   });
 
+  const hostsDeployed = !isZeroAddress(client.addresses.tranche) || !isZeroAddress(client.addresses.tranchePrivate);
+  const offerRefundsJob = section('offerRefunds', hostsDeployed, [] as OfferRefundClaimable[], !!givenOfferMarkets, async () => {
+    let refs: (Address | RedeemableRef)[];
+    if (givenOfferMarkets) {
+      refs = givenOfferMarkets;
+    } else {
+      refs = [];
+      for await (const m of client.api.paginatePages((p) => client.api.getWalletMarkets(who, p), { limit: 100 })) {
+        refs.push(m.host ? { market: m.marketToken as Address, host: m.host as Address } : (m.marketToken as Address));
+      }
+    }
+    const seen = new Set<string>();
+    const rows: OfferRefundClaimable[] = [];
+    for (const r of refs) {
+      const market = typeof r === 'string' ? r : r.market;
+      if (seen.has(market.toLowerCase())) continue;
+      seen.add(market.toLowerCase());
+      const { tranche, tranchePrivate } = client.addresses;
+      const given = typeof r === 'string' ? undefined : r.host;
+      let host: Address | null = null;
+      let kind: 'public' | 'private' = 'public';
+      if (given === 'public' || (given && given !== 'private' && !isZeroAddress(tranche) && eq(given, tranche))) {
+        host = tranche;
+      } else if (given === 'private' || (given && !isZeroAddress(tranchePrivate) && eq(given, tranchePrivate))) {
+        host = tranchePrivate;
+        kind = 'private';
+      } else if (given === undefined) {
+        const found = await client.marketReader.hostOf(market).catch(() => null);
+        if (found) {
+          host = found.host;
+          kind = found.kind;
+        }
+      }
+      if (!host || isZeroAddress(host)) continue;
+      rows.push(...await readOfferRefunds(client, who, market, host, kind));
+    }
+    return rows;
+  });
+
   const emptyUpDown: UpDownClaimables = { user: who, blockNumber, items: [], totals: [] };
   const upDownJob = section('upDown', client.updown.deployed, emptyUpDown, !!givenRounds, async () => {
     let rounds = givenRounds;
@@ -507,8 +614,8 @@ export async function getClaimables(client: BasisClient, user: Address | undefin
     return out;
   });
 
-  const [rewardsRes, marketsRes, upDown, vesting, vault, liquidations] = await Promise.all([
-    holderRewardsJob, marketsJob, upDownJob, vestingJob, vaultJob, liquidationsJob,
+  const [rewardsRes, marketsRes, offerRefunds, upDown, vesting, vault, liquidations] = await Promise.all([
+    holderRewardsJob, marketsJob, offerRefundsJob, upDownJob, vestingJob, vaultJob, liquidationsJob,
   ]);
   const sums = new Map<string, Amount>();
   const add = (a: Amount) => {
@@ -520,6 +627,7 @@ export async function getClaimables(client: BasisClient, user: Address | undefin
   const holderRewards = rewardsRes.rows;
   holderRewards.forEach((r) => add(r.amount));
   marketsRes.rows.forEach((r) => add(r.pairPayout));
+  offerRefunds.forEach((r) => add(r.refund));
   upDown.items.forEach((r) => add(r.payout));
   vesting.forEach((r) => add(r.claimable));
   vault.forEach((r) => add(r.claimable));
@@ -529,7 +637,7 @@ export async function getClaimables(client: BasisClient, user: Address | undefin
   failed.sort((x, y) => order(x.section) - order(y.section));
   return {
     user: who, blockNumber, blockTime, holderRewards, skippedTokens: rewardsRes.skipped, markets: marketsRes.rows,
-    skippedMarkets: marketsRes.skipped, upDown,
+    skippedMarkets: marketsRes.skipped, offerRefunds, upDown,
     vesting, vault, liquidations, totals: [...sums.values()].map((amount) => ({ asset: amount.asset, amount })), skipped, failed,
   };
 }

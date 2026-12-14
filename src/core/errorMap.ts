@@ -68,15 +68,15 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "Only DEV": "Only the token's creator can do this.",
       "Wallet is not whitelisted": "That wallet is not on the whitelist."
     },
+    "burn": {
+      "min burn": "That burn is too small. The minimum is one launch unit of tokens, about one dollar's worth."
+    },
     "addToRewards": {
       "cannot be zero": "Enter an amount above zero.",
       "transfer failed": "A token transfer inside the contract failed. Check your balance and approval, then try again."
     },
     "claimRewards": {
       "mainPair transfer failed": "Rewards could not be paid out. Try again later."
-    },
-    "burn": {
-      "min burn": "That burn is too small. The minimum is one launch unit of tokens, about one dollar's worth."
     }
   },
   "HopExecutor": {
@@ -229,7 +229,8 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
     "getPartialLoanSellAmounts": {
       "Invalid percentage": "Pick a percentage between 1 and 100.",
       "cannot sell off with no profit": "Selling this part would not cover its share of the debt. Wait for the price to rise, or repay instead.",
-      "Already liquidated": "This position was liquidated. There is nothing left to sell; claim the residual instead."
+      "Already liquidated": "This position was liquidated. There is nothing left to sell; claim the residual instead.",
+      "Loan not active": "This position is already closed. There is nothing left to sell."
     },
     "calculateMainPairForTokens": {
       "Insufficient token reserve": "That amount is too large for this token right now. Try a smaller amount.",
@@ -284,7 +285,7 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
     "proposeRanked": {
       "Bad ranking": "That ranking is not valid for this market (check the places, repeats and ties).",
       "Not a ranked market": "This market takes a single answer, not a ranking.",
-      "Too early to propose": "It's too early to propose a result. The creator can propose at close; everyone else 15 minutes after.",
+      "Too early to propose": "It's too early to propose that result. Proposals open at its results time; once betting has closed, BASIS proposes first and every other wallet, the creator included, may propose after the house window. The market's resolution status shows when proposing opens.",
       "Already proposed": "A result has already been proposed. You can dispute it instead.",
       "Rules: not qualified": "This wallet does not meet the proposal rules for this market, so it can't propose. It can still dispute or veto."
     },
@@ -314,10 +315,10 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "Veto only allowed on disputed/voting markets": "A veto is only possible after a dispute.",
       "Veto only allowed once": "This market has already been vetoed.",
       "Already vetoed": "This market has already been vetoed.",
-      "Cant veto propose dispute outcome": "A veto must name a result other than the disputed one.",
       "Veto window not started yet": "The veto window opens when voting ends.",
       "Party to the dispute cannot veto": "The proposer and the disputer can't veto.",
-      "Cannot veto back to the proposal": "A veto can't restore the original proposal."
+      "Cannot veto to the vote winner": "The vote picked that result. A veto has to name a different one.",
+      "Veto needs a third result": "Nobody won the vote, so a veto has to name a result other than the proposal and the dispute."
     },
     "dispute": {
       "Ranked market: use the *Ranked entrypoints": "This market is resolved with a ranking. Pick the finishing order, not a single answer.",
@@ -338,10 +339,10 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "Veto only allowed on disputed/voting markets": "A veto is only possible after a dispute.",
       "Veto only allowed once": "This market has already been vetoed.",
       "Already vetoed": "This market has already been vetoed.",
-      "Cant veto propose dispute outcome": "A veto must name a result other than the disputed one.",
       "Veto window not started yet": "The veto window opens when voting ends.",
       "Party to the dispute cannot veto": "The proposer and the disputer can't veto.",
-      "Cannot veto back to the proposal": "A veto can't restore the original proposal."
+      "Cannot veto to the vote winner": "The vote picked that result. A veto has to name a different one.",
+      "Veto needs a third result": "Nobody won the vote, so a veto has to name a result other than the proposal and the dispute."
     },
     "disputeRankedEarly": {
       "Not a ranked market": "This market takes a single answer, not a ranking.",
@@ -358,11 +359,25 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "Not an authorized voter": "Your wallet is not on the resolution voter list.",
       "Voted": "You already voted in this round."
     },
+    "vetoRankedEarly": {
+      "Not a ranked market": "This market takes a single answer, not a ranking.",
+      "Invalid market": "Unknown market.",
+      "Already resolved": "This market is already resolved.",
+      "Veto only allowed on disputed/voting markets": "A veto is only possible after a dispute.",
+      "Veto only allowed once": "This market has already been vetoed.",
+      "Already vetoed": "This market has already been vetoed.",
+      "Veto window not started yet": "The veto window opens when voting ends.",
+      "Party to the dispute cannot veto": "The proposer and the disputer can't veto.",
+      "Cannot veto to the vote winner": "The vote picked that result. A veto has to name a different one.",
+      "Veto needs a third result": "Nobody won the vote, so a veto has to name a result other than the proposal and the dispute."
+    },
     "finalizeUncontested": {
-      "Wait more": "It's too early to finalize. Wait for the current window to end."
+      "Wait more": "It's too early to finalize. Wait for the current window to end.",
+      "pair short": "The market's currency paid out less than expected, so this was stopped. Not something you can fix here."
     },
     "finalizeMarket": {
-      "Wait more": "It's too early to finalize. Wait for the current window to end."
+      "Wait more": "It's too early to finalize. Wait for the current window to end.",
+      "pair short": "The market's currency paid out less than expected, so this was stopped. Not something you can fix here."
     }
   },
   "MultiUpDown": {
@@ -467,7 +482,7 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
   },
   "PaperAsset": {
     "claim": {
-      "already claimed": "This wallet already claimed this paper token: one claim per wallet."
+      "already claimed": "This wallet already claimed this token."
     }
   },
   "RedemptionReader": {
@@ -711,13 +726,13 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
     "setCreatorFee": {
       "not on MAIN": "Main tokens have no creator or rewards fee.",
       "only dev": "Only the token's creator can change its fees.",
-      "over max": "That fee is above the maximum for this token (creator fee max 1%; rewards fee max from maxRewardsFee).",
+      "over max": "That creator fee is above the most this token allows. The fee settings show the current limit (a prediction market's limit is lower than other tokens').",
       "fee cooldown": "You changed this fee recently. Wait for the cooldown to end."
     },
     "setRewardsFee": {
       "not on MAIN": "Main tokens have no creator or rewards fee.",
       "only dev": "Only the token's creator can change its fees.",
-      "over max": "That fee is above the maximum for this token (creator fee max 1%; rewards fee max from maxRewardsFee).",
+      "over max": "That rewards fee is above the most this token allows. The fee settings show the current limit.",
       "fee cooldown": "You changed this fee recently. Wait for the cooldown to end.",
       "rewards off": "Holder rewards are switched off for this token, so it has no rewards fee."
     },
@@ -752,7 +767,7 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "transfer failed": "A token transfer inside the contract failed. Check your balance and approval, then try again.",
       "not a BASIS contract": "Fees can only come from BASIS contracts.",
       "Invalid token": "Fees can only be routed for BASIS tokens.",
-      "Betting closed": "Betting on this market has closed.",
+      "Betting closed": "Betting on this answer has closed: its close time has passed, or voting on the result has started.",
       "Outcome proposed": "A result has been proposed for this market: no bets while the proposal is live.",
       "no route": "This token can't pay for this bet: no route from it to the market's pair asset is set up. Pay with the pair asset, the market's main or another token.",
       "above cap": "That bet is larger than the outside route allows right now (a cap per 12-second window). Bet a smaller amount or wait about 12 seconds.",
@@ -761,7 +776,9 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "Zero main": "That token amount is too small to sell for anything, so it can't pay for a bet. Bet a larger amount.",
       "Zero sold": "That token amount is too small to sell for anything, so it can't pay for a bet. Bet a larger amount.",
       "hosts only": "This market can't take bets in this token. Pay with the market's pair asset, its main or the market token.",
-      "Deadline": "The time limit ran out before this went out. Nothing was sent. Try again."
+      "Deadline": "The time limit ran out before this went out. Nothing was sent. Try again.",
+      "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here.",
+      "pair short": "The market's currency paid out less than expected, so this was stopped. Not something you can fix here."
     },
     "buyOrdersAndContract": {
       "Presale over": "The presale has finished. Refresh: the token now trades on its normal market.",
@@ -779,12 +796,12 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "transfer failed": "A token transfer inside the contract failed. Check your balance and approval, then try again.",
       "not a BASIS contract": "Fees can only come from BASIS contracts.",
       "Invalid token": "Fees can only be routed for BASIS tokens.",
-      "Betting closed": "Betting on this market has closed.",
-      "Outcome proposed": "A result has been proposed for this market: no bets while the proposal is live.",
-      "pair unit": "The order book can't settle in this market's currency.",
+      "pair unit": "Buying and selling between people isn't available in this market's currency. Not something you can fix here.",
       "dust fill": "That fill is too small. Buy more.",
-      "max cost": "The order's price moved above your limit. Try again.",
-      "hosts only": "This market can't take bets in this token. Pay with the market's pair asset, its main or the market token."
+      "max cost": "The price of that listing rose above your limit before your buy went through. Try again.",
+      "hosts only": "This market can't take bets in this token. Pay with the market's pair asset, its main or the market token.",
+      "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here.",
+      "pair short": "The market's currency paid out less than expected, so this was stopped. Not something you can fix here."
     },
     "createMarket": {
       "Presale over": "The presale has finished. Refresh: the token now trades on its normal market.",
@@ -806,9 +823,12 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "Approval expired": "The market review approval expired before sending. Ask for a new review.",
       "Signer unset": "Not available right now. Not something you can fix here.",
       "Approval already used": "That approval was already used. Request a new review.",
-      "Invalid approval": "The contract rejected the review approval (the name, symbol or answers changed, or it was signed for another contract). Request a fresh review.",
+      "Invalid approval": "The contract rejected the review approval (the name, symbol, answers, close times or results time changed, or it was signed for another contract). Request a fresh review.",
       "asset mismatch": "This main token is paired with a different asset than this market contract has registered for it, so a market can't be opened on it. Pick another main.",
-      "hosts only": "This market can't take bets in this token. Pay with the market's pair asset, its main or the market token."
+      "hosts only": "This market can't take bets in this token. Pay with the market's pair asset, its main or the market token.",
+      "Bad option closes": "Those answer close times can't be used. Each must be at least a minute from now and before the market's close (or 0 for at the close), at least one answer must close with the market, and only dated single-winner markets without a separate results time can have them.",
+      "eventEnd needs endTime": "A results time needs a close time. Set when betting closes, or remove the results time.",
+      "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here."
     },
     "redeem": {
       "Presale over": "The presale has finished. Refresh: the token now trades on its normal market.",
@@ -824,7 +844,62 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "Below minOut": "The payout came in under your minimum. Try again, use more slices, or lower the minimum.",
       "fraction 1-10000": "Pick a share of your payout between 0.01% and 100%.",
       "Nothing to redeem": "You have nothing left to redeem on this market.",
-      "hosts only": "This market can't take bets in this token. Pay with the market's pair asset, its main or the market token."
+      "hosts only": "This market can't take bets in this token. Pay with the market's pair asset, its main or the market token.",
+      "pair short": "The market's currency paid out less than expected, so this was stopped. Not something you can fix here."
+    },
+    "mintSet": {
+      "Presale over": "The presale has finished. Refresh: the token now trades on its normal market.",
+      "No WL for freeze": "This token is whitelist-only right now, and your wallet is not on the list.",
+      "Overcapped on WL buying": "That buy is over your whitelist limit for this token. Buy a smaller amount.",
+      "token transfer failed": "A token transfer inside the contract failed. Check your balance and approval, then try again.",
+      "has not bonded yet": "The token is still in its presale. Refresh and try again.",
+      "Trading is not enabled": "Trading on this pair has not opened yet.",
+      "mainPair transfer failed": "A token transfer inside the contract failed. Check your balance and approval, then try again.",
+      "ReentrancyGuard: reentrant call": "The swap is busy with another step of this transaction. Try again.",
+      "unknown pair": "This token's main token is not registered with the swap, or its pair is paused.",
+      "Approve": "Swap approval failed.",
+      "Sell: need market token": "A redeem must send the market's own token.",
+      "Buy: need asset/MAIN": "This token can't pay for this bet here: it needs an outside route to the market's pair asset, and no route executor is set up on this chain. Pay with the pair asset, the market's main or a BASIS token that shares the pair asset.",
+      "Bad tax token": "Fee routing failed.",
+      "transfer failed": "A token transfer inside the contract failed. Check your balance and approval, then try again.",
+      "not a BASIS contract": "Fees can only come from BASIS contracts.",
+      "Invalid token": "Fees can only be routed for BASIS tokens.",
+      "no route": "This token can't pay for this bet: no route from it to the market's pair asset is set up. Pay with the pair asset, the market's main or another token.",
+      "above cap": "That bet is larger than the outside route allows right now (a cap per 12-second window). Bet a smaller amount or wait about 12 seconds.",
+      "zero hop": "The outside pool returned nothing for this bet amount. Bet a larger amount.",
+      "Zero bought": "That bet is too small to buy any of the market's main token. Bet a larger amount.",
+      "Zero main": "That token amount is too small to sell for anything, so it can't pay for a bet. Bet a larger amount.",
+      "Zero sold": "That token amount is too small to sell for anything, so it can't pay for a bet. Bet a larger amount.",
+      "hosts only": "This market can't take bets in this token. Pay with the market's pair asset, its main or the market token.",
+      "Deadline": "The time limit ran out before this went out. Nothing was sent. Try again.",
+      "order too small": "That is too small: a new listing, buy offer or offer against has to be worth at least one unit of this market's main token (about $1 on most markets).",
+      "Sets closed": "Not open on this market now: sets, matching and offers against work only on public markets with a fixed close time and at most 150 outcomes, after betting has closed and before the result, while the book is open (offers against: winner-takes-all markets only).",
+      "min bet": "That amount is below this market's minimum bet. Add a little more.",
+      "min tokens": "The price moved and you would get less than your minimum after the fee. Nothing was bought. Try again.",
+      "set too small": "That size doesn't work here. Every answer has to get a part (try a larger amount), a partial return can't take an answer's last part (return less, or the whole market), and a market with an answer nobody holds, or with nothing left in it, takes no sets.",
+      "one price per option": "Give one price for each answer (0 keeps that part), or none.",
+      "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here.",
+      "pair short": "The market's currency paid out less than expected, so this was stopped. Not something you can fix here."
+    },
+    "returnSet": {
+      "Presale over": "The presale has finished. Refresh: the token now trades on its normal market.",
+      "has not bonded yet": "The token is still in its presale. Refresh and try again.",
+      "main transfer failed": "A token transfer inside the contract failed. Check your balance and approval, then try again.",
+      "Trading is not enabled": "Trading on this pair has not opened yet.",
+      "ReentrancyGuard: reentrant call": "The swap is busy with another step of this transaction. Try again.",
+      "unknown pair": "This token's main token is not registered with the swap, or its pair is paused.",
+      "Approve": "Swap approval failed.",
+      "Sell: need market token": "A redeem must send the market's own token.",
+      "Bad tax token": "Fee routing failed.",
+      "slices 1-25": "Pick between 1 and 25 slices.",
+      "Below minOut": "The payout came in under your minimum. Try again, use more slices, or lower the minimum.",
+      "hosts only": "This market can't take bets in this token. Pay with the market's pair asset, its main or the market token.",
+      "Sets closed": "Not open on this market now: sets, matching and offers against work only on public markets with a fixed close time and at most 150 outcomes, after betting has closed and before the result, while the book is open (offers against: winner-takes-all markets only).",
+      "set too small": "That size doesn't work here. Every answer has to get a part (try a larger amount), a partial return can't take an answer's last part (return less, or the whole market), and a market with an answer nobody holds, or with nothing left in it, takes no sets.",
+      "Set shares": "You don't hold enough of every answer for that return. Cancel listings that hold them, or return a little less.",
+      "leaves dust": "That would leave too little in the market. Return a little less, or the whole market.",
+      "fraction": "Pick a size above zero and no more than the whole market.",
+      "pair short": "The market's currency paid out less than expected, so this was stopped. Not something you can fix here."
     },
     "setWhitelistedWallet": {
       "no wallets provided": "Add at least one wallet to the whitelist."
@@ -833,12 +908,36 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "Wallet is not whitelisted": "That wallet is not on the whitelist."
     },
     "listOrder": {
-      "empty order": "List at least some shares."
+      "empty order": "Pick an amount above zero to list.",
+      "Price needed": "That needs a fixed price from 0.001 to 1,000,000. Once betting on an answer has closed a listing can't follow the pool price, and a listing that follows the pool price can't have its price changed (cancel it and list again).",
+      "order too small": "That is too small: a new listing, buy offer or offer against has to be worth at least one unit of this market's main token (about $1 on most markets)."
     },
     "buyOrder": {
-      "pair unit": "The order book can't settle in this market's currency.",
+      "pair unit": "Buying and selling between people isn't available in this market's currency. Not something you can fix here.",
       "dust fill": "That fill is too small. Buy more.",
-      "max cost": "The order's price moved above your limit. Try again."
+      "max cost": "The price of that listing rose above your limit before your buy went through. Try again.",
+      "Invalid proposed": "Buying from listings is paused while this market's result may be voided. Try again once that is settled.",
+      "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here."
+    },
+    "placeBuyOffer": {
+      "pair unit": "Buying and selling between people isn't available in this market's currency. Not something you can fix here.",
+      "order too small": "That is too small: a new listing, buy offer or offer against has to be worth at least one unit of this market's main token (about $1 on most markets).",
+      "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here."
+    },
+    "repriceOrders": {
+      "Price needed": "That needs a fixed price from 0.001 to 1,000,000. Once betting on an answer has closed a listing can't follow the pool price, and a listing that follows the pool price can't have its price changed (cancel it and list again)."
+    },
+    "matchSet": {
+      "Sets closed": "Not open on this market now: sets, matching and offers against work only on public markets with a fixed close time and at most 150 outcomes, after betting has closed and before the result, while the book is open (offers against: winner-takes-all markets only).",
+      "set too small": "That size doesn't work here. Every answer has to get a part (try a larger amount), a partial return can't take an answer's last part (return less, or the whole market), and a market with an answer nobody holds, or with nothing left in it, takes no sets.",
+      "Frozen": "Offers can't be matched into sets while this market's token is still in its presale.",
+      "pieces": "A match takes 1 to 24 buy offers and offers against.",
+      "pieces do not make a set": "Those offers don't cover every outcome exactly once, so they can't be matched.",
+      "option twice": "Two of those offers cover the same outcome: each outcome can be in a match once.",
+      "above ceiling": "That offer is priced above what it can be filled at right now. Wait, or pick another.",
+      "offer": "One of those buy offers can't take part: it is done, too small for its part, or short of money after a fee change. Pick another.",
+      "bundle": "That offer against can't be filled for that amount: it is done, has less left, or is short of money after a fee change. Fill less, or pick another.",
+      "offers short": "Those offers don't pay enough for a full set right now, or would leave you less than your minimum. Nothing was matched."
     },
     "*": {
       "Invalid proposed": "Listed shares can't be bought while the market might be voided (INVALID is proposed or backed by a vote)."
@@ -861,10 +960,12 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "transfer failed": "A token transfer inside the contract failed. Check your balance and approval, then try again.",
       "not a BASIS contract": "Fees can only come from BASIS contracts.",
       "Invalid token": "Fees can only be routed for BASIS tokens.",
-      "pair unit": "The order book can't settle in this market's currency.",
+      "pair unit": "Buying and selling between people isn't available in this market's currency. Not something you can fix here.",
       "dust fill": "That fill is too small. Buy more.",
-      "max cost": "The order's price moved above your limit. Try again.",
-      "hosts only": "This market can't take bets in this token. Pay with the market's pair asset, its main or the market token."
+      "max cost": "The price of that listing rose above your limit before your buy went through. Try again.",
+      "hosts only": "This market can't take bets in this token. Pay with the market's pair asset, its main or the market token.",
+      "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here.",
+      "pair short": "The market's currency paid out less than expected, so this was stopped. Not something you can fix here."
     },
     "createMarket": {
       "Presale over": "The presale has finished. Refresh: the token now trades on its normal market.",
@@ -884,9 +985,11 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "Approval expired": "The market review approval expired before sending. Ask for a new review.",
       "Signer unset": "Not available right now. Not something you can fix here.",
       "Approval already used": "That approval was already used. Request a new review.",
-      "Invalid approval": "The contract rejected the review approval (the name, symbol or answers changed, or it was signed for another contract). Request a fresh review.",
+      "Invalid approval": "The contract rejected the review approval (the name, symbol, answers, close times or results time changed, or it was signed for another contract). Request a fresh review.",
       "asset mismatch": "This main token is paired with a different asset than this market contract has registered for it, so a market can't be opened on it. Pick another main.",
-      "hosts only": "This market can't take bets in this token. Pay with the market's pair asset, its main or the market token."
+      "hosts only": "This market can't take bets in this token. Pay with the market's pair asset, its main or the market token.",
+      "eventEnd needs endTime": "A results time needs a close time. Set when betting closes, or remove the results time.",
+      "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here."
     },
     "manageWhitelist": {
       "no wallets provided": "Add at least one wallet to the whitelist.",
@@ -897,12 +1000,30 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "Wallet is not whitelisted": "That wallet is not on the whitelist."
     },
     "listOrder": {
-      "empty order": "List at least some shares."
+      "empty order": "Pick an amount above zero to list.",
+      "Price needed": "That needs a fixed price from 0.001 to 1,000,000. Once betting on an answer has closed a listing can't follow the pool price, and a listing that follows the pool price can't have its price changed (cancel it and list again).",
+      "order too small": "That is too small: a new listing, buy offer or offer against has to be worth at least one unit of this market's main token (about $1 on most markets)."
     },
     "buyOrder": {
-      "pair unit": "The order book can't settle in this market's currency.",
+      "pair unit": "Buying and selling between people isn't available in this market's currency. Not something you can fix here.",
       "dust fill": "That fill is too small. Buy more.",
-      "max cost": "The order's price moved above your limit. Try again."
+      "max cost": "The price of that listing rose above your limit before your buy went through. Try again.",
+      "Invalid proposed": "Buying from listings is paused while this market's result may be voided. Try again once that is settled.",
+      "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here."
+    },
+    "placeBuyOffer": {
+      "pair unit": "Buying and selling between people isn't available in this market's currency. Not something you can fix here.",
+      "order too small": "That is too small: a new listing, buy offer or offer against has to be worth at least one unit of this market's main token (about $1 on most markets).",
+      "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here."
+    },
+    "repriceOrders": {
+      "Price needed": "That needs a fixed price from 0.001 to 1,000,000. Once betting on an answer has closed a listing can't follow the pool price, and a listing that follows the pool price can't have its price changed (cancel it and list again)."
+    },
+    "finalize": {
+      "pair short": "The market's currency paid out less than expected, so this was stopped. Not something you can fix here."
+    },
+    "*": {
+      "Invalid proposed": "Listed shares can't be bought while the market might be voided (INVALID is proposed or backed by a vote)."
     }
   },
   "Vault": {
@@ -1034,9 +1155,10 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
     },
     "createGradualVesting": {
       "Invalid ecosystem": "That main token is not registered with vesting. Pick the token's own main.",
-      "Not an Ecosystem token": "Only BASIS tokens can be vested.",
+      "Not an Ecosystem token": "Only BASIS tokens can be vested, each with its own main.",
+      "Memo too long": "A comment can be at most 256 characters (emoji and accents count as more). Shorten it.",
       "Amount must be greater than zero": "Enter an amount above zero for every recipient.",
-      "Vesting duration must be at least 1 hour": "A vesting must last at least 1 hour.",
+      "Vesting duration must be at least 1 hour": "A vesting must last at least 1 hour (a gradual one at least 1 day).",
       "Duration too long": "A vesting can last at most 990 days.",
       "Start too far": "The start date can be at most 7 days from now.",
       "End too far": "The vesting must end within 990 days from now. Shorten it or start sooner.",
@@ -1046,9 +1168,10 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
     },
     "createCliffVesting": {
       "Invalid ecosystem": "That main token is not registered with vesting. Pick the token's own main.",
-      "Not an Ecosystem token": "Only BASIS tokens can be vested.",
+      "Not an Ecosystem token": "Only BASIS tokens can be vested, each with its own main.",
+      "Memo too long": "A comment can be at most 256 characters (emoji and accents count as more). Shorten it.",
       "Amount must be greater than zero": "Enter an amount above zero for every recipient.",
-      "Vesting duration must be at least 1 hour": "A vesting must last at least 1 hour.",
+      "Vesting duration must be at least 1 hour": "A vesting must last at least 1 hour (a gradual one at least 1 day).",
       "Duration too long": "A vesting can last at most 990 days.",
       "Unlock time must be in the future": "Pick an unlock date in the future.",
       "Insufficient fee": "Send the vesting fee in the chain's native coin with this transaction (feeAmount when feeEnabled and you are not fee-whitelisted; a surplus is refunded).",
@@ -1056,9 +1179,10 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
     },
     "batchCreateGradualVesting": {
       "Invalid ecosystem": "That main token is not registered with vesting. Pick the token's own main.",
-      "Not an Ecosystem token": "Only BASIS tokens can be vested.",
+      "Not an Ecosystem token": "Only BASIS tokens can be vested, each with its own main.",
+      "Memo too long": "A comment can be at most 256 characters (emoji and accents count as more). Shorten it.",
       "Amount must be greater than zero": "Enter an amount above zero for every recipient.",
-      "Vesting duration must be at least 1 hour": "A vesting must last at least 1 hour.",
+      "Vesting duration must be at least 1 hour": "A vesting must last at least 1 hour (a gradual one at least 1 day).",
       "Duration too long": "A vesting can last at most 990 days.",
       "Start too far": "The start date can be at most 7 days from now.",
       "End too far": "The vesting must end within 990 days from now. Shorten it or start sooner.",
@@ -1071,9 +1195,10 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
     },
     "batchCreateCliffVesting": {
       "Invalid ecosystem": "That main token is not registered with vesting. Pick the token's own main.",
-      "Not an Ecosystem token": "Only BASIS tokens can be vested.",
+      "Not an Ecosystem token": "Only BASIS tokens can be vested, each with its own main.",
+      "Memo too long": "A comment can be at most 256 characters (emoji and accents count as more). Shorten it.",
       "Amount must be greater than zero": "Enter an amount above zero for every recipient.",
-      "Vesting duration must be at least 1 hour": "A vesting must last at least 1 hour.",
+      "Vesting duration must be at least 1 hour": "A vesting must last at least 1 hour (a gradual one at least 1 day).",
       "Duration too long": "A vesting can last at most 990 days.",
       "Unlock time must be in the future": "Pick an unlock date in the future.",
       "Insufficient fee": "Send the vesting fee in the chain's native coin with this transaction (feeAmount when feeEnabled and you are not fee-whitelisted; a surplus is refunded).",
@@ -1154,6 +1279,7 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "No WL for freeze": "This token is whitelist-only right now, and your wallet is not on the list.",
       "token transfer failed": "A token transfer inside the contract failed. Check your balance and approval, then try again.",
       "has not bonded yet": "The token is still in its presale. Refresh and try again.",
+      "min burn": "That burn is too small. The minimum is one launch unit of tokens, about one dollar's worth.",
       "no wallets provided": "Add at least one wallet to the whitelist.",
       "Wallet is not whitelisted": "That wallet is not on the whitelist.",
       "cannot be zero": "Enter an amount above zero.",
@@ -1265,7 +1391,6 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "ETH fail": "The native-coin payout could not be sent to the recipient.",
       "not on MAIN": "Main tokens have no creator or rewards fee.",
       "only dev": "Only the token's creator can change its fees.",
-      "over max": "That fee is above the maximum for this token (creator fee max 1%; rewards fee max from maxRewardsFee).",
       "fee cooldown": "You changed this fee recently. Wait for the cooldown to end.",
       "closed": "New referrals are not accepted right now.",
       "referrer set": "Your referrer is already set. Once set, you can't change it yourself.",
@@ -1284,9 +1409,10 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "Rewards approve failed": "Fee routing failed.",
       "Vault approve failed": "Fee routing failed.",
       "Invalid ecosystem": "That main token is not registered with vesting. Pick the token's own main.",
-      "Not an Ecosystem token": "Only BASIS tokens can be vested.",
+      "Not an Ecosystem token": "Only BASIS tokens can be vested, each with its own main.",
+      "Memo too long": "A comment can be at most 256 characters (emoji and accents count as more). Shorten it.",
       "Amount must be greater than zero": "Enter an amount above zero for every recipient.",
-      "Vesting duration must be at least 1 hour": "A vesting must last at least 1 hour.",
+      "Vesting duration must be at least 1 hour": "A vesting must last at least 1 hour (a gradual one at least 1 day).",
       "Duration too long": "A vesting can last at most 990 days.",
       "Start too far": "The start date can be at most 7 days from now.",
       "End too far": "The vesting must end within 990 days from now. Shorten it or start sooner.",
@@ -1328,7 +1454,7 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "No uint8 host": "Single-answer resolution is not available on this resolver.",
       "Bad outcome": "That answer is not an option in this market.",
       "Not a ranked market": "This market takes a single answer, not a ranking.",
-      "Too early to propose": "It's too early to propose a result. The creator can propose at close; everyone else 15 minutes after.",
+      "Too early to propose": "It's too early to propose that result. Proposals open at its results time; once betting has closed, BASIS proposes first and every other wallet, the creator included, may propose after the house window. The market's resolution status shows when proposing opens.",
       "Already proposed": "A result has already been proposed. You can dispute it instead.",
       "No proposal to dispute": "No result has been proposed yet. Propose one instead.",
       "Already in dispute": "This result is already disputed and in voting.",
@@ -1346,25 +1472,24 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "Veto only allowed on disputed/voting markets": "A veto is only possible after a dispute.",
       "Veto only allowed once": "This market has already been vetoed.",
       "Already vetoed": "This market has already been vetoed.",
-      "Cant veto propose dispute outcome": "A veto must name a result other than the disputed one.",
       "Veto window not started yet": "The veto window opens when voting ends.",
       "Party to the dispute cannot veto": "The proposer and the disputer can't veto.",
-      "Cannot veto back to the proposal": "A veto can't restore the original proposal.",
-      "Betting closed": "Betting on this market has closed.",
+      "Betting closed": "Betting on this answer has closed: its close time has passed, or voting on the result has started.",
       "Outcome proposed": "A result has been proposed for this market: no bets while the proposal is live.",
       "slices 1-25": "Pick between 1 and 25 slices.",
-      "empty order": "List at least some shares.",
-      "pair unit": "The order book can't settle in this market's currency.",
+      "empty order": "Pick an amount above zero to list.",
+      "pair unit": "Buying and selling between people isn't available in this market's currency. Not something you can fix here.",
       "dust fill": "That fill is too small. Buy more.",
-      "max cost": "The order's price moved above your limit. Try again.",
+      "max cost": "The price of that listing rose above your limit before your buy went through. Try again.",
       "Below minOut": "The payout came in under your minimum. Try again, use more slices, or lower the minimum.",
       "fraction 1-10000": "Pick a share of your payout between 0.01% and 100%.",
       "Nothing to redeem": "You have nothing left to redeem on this market.",
       "Approval expired": "The market review approval expired before sending. Ask for a new review.",
       "Signer unset": "Not available right now. Not something you can fix here.",
       "Approval already used": "That approval was already used. Request a new review.",
-      "Invalid approval": "The contract rejected the review approval (the name, symbol or answers changed, or it was signed for another contract). Request a fresh review.",
+      "Invalid approval": "The contract rejected the review approval (the name, symbol, answers, close times or results time changed, or it was signed for another contract). Request a fresh review.",
       "Rules: not qualified": "This wallet does not meet the proposal rules for this market, so it can't propose. It can still dispute or veto.",
+      "Invalid proposed": "Buying from listings is paused while this market's result may be voided. Try again once that is settled.",
       "ERC20: insufficient allowance": "Approve the amount first. Your approval is lower than this transaction needs.",
       "ERC20: transfer amount exceeds balance": "Not enough balance for this transaction.",
       "ERC20: transfer to the zero address": "The recipient address is missing.",
@@ -1390,7 +1515,40 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "hubs only": "Only a loan hub can convert a token for a repay.",
       "Unknown main": "That main token is not registered with the swap, so the vault can't use it.",
       "Loan active": "This vault loan is still open, so it can't be settled as liquidated yet.",
-      "no ETH": "This contract does not take native coin sent to it directly."
+      "no ETH": "This contract does not take native coin sent to it directly.",
+      "already claimed": "This wallet already claimed this token.",
+      "Bad option closes": "Those answer close times can't be used. Each must be at least a minute from now and before the market's close (or 0 for at the close), at least one answer must close with the market, and only dated single-winner markets without a separate results time can have them.",
+      "eventEnd needs endTime": "A results time needs a close time. Set when betting closes, or remove the results time.",
+      "Book closed": "The order book is closed on this market right now: trading is paused, the market is resolved, or its result may be voided.",
+      "Unlocked shares": "You don't have that much free to sell. Part of it may be in a listing: cancel the listing, or sell less.",
+      "min net": "You would receive less than your minimum, because the buy offers changed. Nothing was sold. Try again.",
+      "Price needed": "That needs a fixed price from 0.001 to 1,000,000. Once betting on an answer has closed a listing can't follow the pool price, and a listing that follows the pool price can't have its price changed (cancel it and list again).",
+      "order too small": "That is too small: a new listing, buy offer or offer against has to be worth at least one unit of this market's main token (about $1 on most markets).",
+      "Sets closed": "Not open on this market now: sets, matching and offers against work only on public markets with a fixed close time and at most 150 outcomes, after betting has closed and before the result, while the book is open (offers against: winner-takes-all markets only).",
+      "min bet": "That amount is below this market's minimum bet. Add a little more.",
+      "min tokens": "The price moved and you would get less than your minimum after the fee. Nothing was bought. Try again.",
+      "set too small": "That size doesn't work here. Every answer has to get a part (try a larger amount), a partial return can't take an answer's last part (return less, or the whole market), and a market with an answer nobody holds, or with nothing left in it, takes no sets.",
+      "Set shares": "You don't hold enough of every answer for that return. Cancel listings that hold them, or return a little less.",
+      "leaves dust": "That would leave too little in the market. Return a little less, or the whole market.",
+      "fraction": "Pick a size above zero and no more than the whole market.",
+      "one price per option": "Give one price for each answer (0 keeps that part), or none.",
+      "Frozen": "Offers can't be matched into sets while this market's token is still in its presale.",
+      "pieces": "A match takes 1 to 24 buy offers and offers against.",
+      "pieces do not make a set": "Those offers don't cover every outcome exactly once, so they can't be matched.",
+      "option twice": "Two of those offers cover the same outcome: each outcome can be in a match once.",
+      "above ceiling": "That offer is priced above what it can be filled at right now. Wait, or pick another.",
+      "offer": "One of those buy offers can't take part: it is done, too small for its part, or short of money after a fee change. Pick another.",
+      "bundle": "That offer against can't be filled for that amount: it is done, has less left, or is short of money after a fee change. Fill less, or pick another.",
+      "offers short": "Those offers don't pay enough for a full set right now, or would leave you less than your minimum. Nothing was matched.",
+      "mask": "Pick at least one answer, and only answers this market has.",
+      "one ask per option": "Give exactly one listing for each outcome of the offer against, in outcome order.",
+      "asks above the bundle": "Those listings cost more than the offer against pays. Pick cheaper listings, or fill less.",
+      "min leftover": "You would keep less than your minimum from this fill. Nothing was filled. Try again.",
+      "ask": "One of those listings can't be used: it is done, on another answer, follows the pool price, belongs to the buyer, or is too small for its part. Pick another.",
+      "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here.",
+      "pair short": "The market's currency paid out less than expected, so this was stopped. Not something you can fix here.",
+      "Cannot veto to the vote winner": "The vote picked that result. A veto has to name a different one.",
+      "Veto needs a third result": "Nobody won the vote, so a veto has to name a result other than the proposal and the dispute."
     }
   }
 };
@@ -1445,6 +1603,9 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
       "Approve the veto bond first, and make sure you hold enough of the bond token."
     ],
     "vetoRanked": [
+      "Approve the veto bond first, and make sure you hold enough of the bond token."
+    ],
+    "vetoRankedEarly": [
       "Approve the veto bond first, and make sure you hold enough of the bond token."
     ]
   },
@@ -1506,6 +1667,12 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
       "Clearing stuck liquidity failed.",
       "That token is not a BASIS market token."
     ],
+    "returnSet": [
+      "Token transfer or approval failed.",
+      "That amount is too small to convert into the pair asset. On a bet this means the bet fee is worth less than the smallest unit of the pair asset: bet a larger amount. On a redeem or claim nothing was sold: use a larger amount.",
+      "Clearing stuck liquidity failed.",
+      "That token is not a BASIS market token."
+    ],
     "createMarket": [
       "Market creation is paused on this contract right now.",
       "Markets can't be created on this main token right now.",
@@ -1516,7 +1683,7 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
       "The seed converted to nothing. Raise the seed.",
       "The creation fee sent does not match. Refresh the fee and try again.",
       "The seed must be at least this market contract's minimum for the chosen main and a whole multiple of its seed step (10 units of that main).",
-      "Prize places must be between 1 and the maximum, and no more than the number of answers.",
+      "Prize places must be between 1 and the maximum, and fewer than the number of answers.",
       "Each prize place needs a minimum share. Change the split.",
       "Prize shares can't grow from one place to the next.",
       "Prize shares must add up to 100%.",
@@ -1549,7 +1716,7 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
       "This market can't take that bet (unknown market, already resolved, no such answer, or zero amount).",
       "This market is whitelist-only, and your wallet is not on the list.",
       "You can't buy your own order.",
-      "This order is priced above the market right now.",
+      "This listing can't be bought right now: its price is above the most it can sell for at the moment, or it follows the pool price and betting on this answer has closed.",
       "The seller no longer holds these shares.",
       "Approve the market's currency first, and make sure you hold enough.",
       "Approve the bet amount first, and make sure you hold it.",
@@ -1559,6 +1726,16 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
       "That amount is too small to convert into the pair asset. On a bet this means the bet fee is worth less than the smallest unit of the pair asset: bet a larger amount. On a redeem or claim nothing was sold: use a larger amount.",
       "That bet is too small to convert into market tokens. Bet more.",
       "That token is not a BASIS market token."
+    ],
+    "mintSet": [
+      "Approve the bet amount first, and make sure you hold it.",
+      "That bet is too small to convert. Bet more.",
+      "This market's token is still in its presale and only wallets on its list can buy. Your wallet is not on the list.",
+      "Token transfer or approval failed.",
+      "That amount is too small to convert into the pair asset. On a bet this means the bet fee is worth less than the smallest unit of the pair asset: bet a larger amount. On a redeem or claim nothing was sold: use a larger amount.",
+      "That bet is too small to convert into market tokens. Bet more.",
+      "That token is not a BASIS market token.",
+      "The outside pool rejected this swap. Try a smaller amount or try again."
     ],
     "disableFreeze": [
       "Only the market's creator can lift the whitelist."
@@ -1580,7 +1757,7 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
       "This order is no longer available.",
       "Fill amount is zero or larger than the order.",
       "You can't buy your own order.",
-      "This order is priced above the market right now.",
+      "This listing can't be bought right now: its price is above the most it can sell for at the moment, or it follows the pool price and betting on this answer has closed.",
       "The seller no longer holds these shares.",
       "Approve the market's currency first, and make sure you hold enough.",
       "Token transfer or approval failed."
@@ -1588,6 +1765,23 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
     "cancelOrder": [
       "This isn't your order.",
       "This order is already filled or cancelled."
+    ],
+    "placeBuyOffer": [
+      "A buy offer needs an amount above zero and a price from 0.001 to 1,000,000.",
+      "This market can't take a buy offer (unknown market, already resolved, or no such outcome).",
+      "Trading is paused on this contract right now.",
+      "Approve the market's currency first, and make sure you hold enough."
+    ],
+    "cancelBuyOffer": [
+      "This isn't your buy offer (or it does not exist), or there is nothing left in it to return."
+    ],
+    "repriceOrders": [
+      "This market is settled. Listings can't be changed now.",
+      "One of those listings isn't yours, or doesn't exist.",
+      "Give one price for each listing."
+    ],
+    "cancelBundleOffer": [
+      "This isn't your offer against outcomes (or it does not exist), or there is nothing left in it to return."
     ]
   },
   "TrancheMarketPrivate": {
@@ -1600,7 +1794,7 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
       "The seed converted to nothing. Raise the seed.",
       "The creation fee sent does not match. Refresh the fee and try again.",
       "The seed must be at least this market contract's minimum for the chosen main and a whole multiple of its seed step (10 units of that main).",
-      "Prize places must be between 1 and the maximum, and no more than the number of answers.",
+      "Prize places must be between 1 and the maximum, and fewer than the number of answers.",
       "Each prize place needs a minimum share. Change the split.",
       "Prize shares can't grow from one place to the next.",
       "Prize shares must add up to 100%.",
@@ -1616,13 +1810,11 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
       "Pay with this market's own currency.",
       "You would get fewer shares than your minimum. The price moved. Try again.",
       "Betting is paused on this contract right now.",
-      "This market can't take that bet (already resolved, no such answer, or zero amount).",
+      "This market can't take that bet (unknown market, already resolved, no such answer, or zero amount).",
       "This is a private market and your wallet is not on its buyer list.",
-      "Betting on this market has closed.",
-      "Voting has started on this open-ended market, so betting is closed.",
       "This market is whitelist-only, and your wallet is not on the list.",
       "You can't buy your own order.",
-      "This order is priced above the market right now.",
+      "This listing can't be bought right now: its price is above the most it can sell for at the moment, or it follows the pool price and betting on this answer has closed.",
       "The seller no longer holds these shares.",
       "Approve the market's currency first, and make sure you hold enough.",
       "Approve the bet amount first, and make sure you hold it.",
@@ -1658,7 +1850,7 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
       "This order is no longer available.",
       "Fill amount is zero or larger than the order.",
       "You can't buy your own order.",
-      "This order is priced above the market right now.",
+      "This listing can't be bought right now: its price is above the most it can sell for at the moment, or it follows the pool price and betting on this answer has closed.",
       "The seller no longer holds these shares.",
       "Approve the market's currency first, and make sure you hold enough.",
       "Token transfer or approval failed."
@@ -1666,7 +1858,7 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
     "vote": [
       "You are not a voter on this market, or you already voted.",
       "This market is already resolved.",
-      "Voting opens when the market closes.",
+      "Voting opens at the market's results time (its close, unless a separate results time was set).",
       "That ranking is not valid for this market.",
       "Token transfer or approval failed."
     ],
@@ -1680,6 +1872,20 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
     "cancelOrder": [
       "This isn't your order.",
       "This order is already filled or cancelled."
+    ],
+    "placeBuyOffer": [
+      "A buy offer needs an amount above zero and a price from 0.001 to 1,000,000.",
+      "This market can't take a buy offer (unknown market, already resolved, or no such outcome).",
+      "Trading is paused on this contract right now.",
+      "Approve the market's currency first, and make sure you hold enough."
+    ],
+    "cancelBuyOffer": [
+      "This isn't your buy offer (or it does not exist), or there is nothing left in it to return."
+    ],
+    "repriceOrders": [
+      "This market is settled. Listings can't be changed now.",
+      "One of those listings isn't yours, or doesn't exist.",
+      "Give one price for each listing."
     ]
   },
   "Vault": {
@@ -1708,7 +1914,7 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
   },
   "Vesting": {
     "changeBeneficiary": [
-      "This vesting has a loan. The beneficiary must repay or settle it first."
+      "This vesting has a loan. Repay or settle it first."
     ],
     "claimTokens": [
       "This vesting has an open loan. Repay (or settle) it before claiming."
