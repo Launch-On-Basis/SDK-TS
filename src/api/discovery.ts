@@ -127,6 +127,8 @@ export interface ApiConfigMain {
   vault?: string | null;
   /** The highest supply multiplier a token created on this main may use. */
   maxSupplyMultiplier?: number;
+  /** The supplyMultiplier that launches a token at about $1 on this main; null when the pair asset is priced live. */
+  dollarSupplyMultiplier?: number | null;
   usdSource?: string;
   live?: boolean;
 }

@@ -2288,7 +2288,8 @@ var ROBINHOOD_ADDRESSES = {
             pairAsset: "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168",
             vault: "0x0000000000000000000000000000000000000000",
             pairSymbol: "USDG",
-            pairDecimals: 6
+            pairDecimals: 6,
+            dollarSupplyMultiplier: 1
         }
     ],
     defaultMain: "stasis-usdg"
@@ -2322,7 +2323,8 @@ var ROBINHOOD_PAPER_ADDRESSES = {
             pairAsset: "0x477b7223Ce57f920A5e8F215112362bDA0d2B1f9",
             vault: "0x5ffDf1030160Fc11699fC363711427a2D5B7D669",
             pairSymbol: "tUSDG",
-            pairDecimals: 6
+            pairDecimals: 6,
+            dollarSupplyMultiplier: 1
         },
         {
             key: "tnvdaplus-tnvda",
@@ -2331,7 +2333,8 @@ var ROBINHOOD_PAPER_ADDRESSES = {
             pairAsset: "0xc6614201D7789FCB5b7B782D58De19ea8B900821",
             vault: "0x5ffDf1030160Fc11699fC363711427a2D5B7D669",
             pairSymbol: "tNVDA",
-            pairDecimals: 18
+            pairDecimals: 18,
+            dollarSupplyMultiplier: 200
         },
         {
             key: "tethplus-teth",
@@ -2340,7 +2343,8 @@ var ROBINHOOD_PAPER_ADDRESSES = {
             pairAsset: "0x7d2F1D4e3Af725CAE4D1b795352f3aB6323B1dED",
             vault: "0x5ffDf1030160Fc11699fC363711427a2D5B7D669",
             pairSymbol: "tETH",
-            pairDecimals: 18
+            pairDecimals: 18,
+            dollarSupplyMultiplier: 2500
         }
     ],
     defaultMain: "stasis-usdg"
@@ -2370,7 +2374,7 @@ var ADDRESS_KEYS = [
     "erc8004Registry"
 ];
 var OPTIONAL_ADDRESS_KEYS = ["extraRankedHost"];
-var MAIN_ENTRY_KEYS = new Set(["key", "label", "main", "pairAsset", "vault", "pairSymbol", "pairDecimals"]);
+var MAIN_ENTRY_KEYS = new Set(["key", "label", "main", "pairAsset", "vault", "pairSymbol", "pairDecimals", "dollarSupplyMultiplier"]);
 function bookAddress(v, where) {
     if (typeof v !== "string" || !ADDRESS_RE.test(v)) {
         throw new ValidationError("addresses", `addresses.${where} must be an address (0x + 40 hex digits), got ${typeof v === "string" ? JSON.stringify(v) : String(v)}.`);
@@ -2400,6 +2404,9 @@ function bookMain(m, i) {
     if (e.pairDecimals != null && (typeof e.pairDecimals !== "number" || !Number.isInteger(e.pairDecimals) || e.pairDecimals < 0 || e.pairDecimals > 255)) {
         throw new ValidationError("addresses", `addresses.mains[${i}].pairDecimals must be a whole number 0-255, got ${String(e.pairDecimals)}.`);
     }
+    if (e.dollarSupplyMultiplier != null && (typeof e.dollarSupplyMultiplier !== "number" || !Number.isInteger(e.dollarSupplyMultiplier) || e.dollarSupplyMultiplier < 1)) {
+        throw new ValidationError("addresses", `addresses.mains[${i}].dollarSupplyMultiplier must be a whole number of at least 1, got ${String(e.dollarSupplyMultiplier)}.`);
+    }
     const out = {
         key: e.key,
         label: e.label ?? e.key,
@@ -2411,6 +2418,8 @@ function bookMain(m, i) {
         out.pairSymbol = e.pairSymbol;
     if (e.pairDecimals != null)
         out.pairDecimals = e.pairDecimals;
+    if (e.dollarSupplyMultiplier != null)
+        out.dollarSupplyMultiplier = e.dollarSupplyMultiplier;
     return out;
 }
 function mergeAddressBook(base, overrides = {}) {
@@ -24197,7 +24206,7 @@ var FactoryModule = class extends BaseModule {
         if (presaleTokens > MAX_UINT256 / 10n ** 18n) {
             throw new ValidationError("presaleTokens", `presaleTokens counts whole tokens and is at most ${MAX_UINT256 / 10n ** 18n}; got ${presaleTokens}.`);
         }
-        const supplyMultiplier = toUint(params.supplyMultiplier ?? 1n, "supplyMultiplier");
+        const givenSupplyMultiplier = params.supplyMultiplier == null ? null : toUint(params.supplyMultiplier, "supplyMultiplier");
         const frozen = toBool(params.frozen, "frozen", false);
         const rewardsEnabled = toBool(params.rewardsEnabled, "rewardsEnabled", false);
         const autoVest = toBool(params.autoVest, "autoVest", false);
@@ -24238,6 +24247,7 @@ var FactoryModule = class extends BaseModule {
         if (startLP < 5000n || startLP > 100000n) {
             throw new ValidationError("invalid starting LP", `startLP is basis points of the main's seed, 5000-100000 (50%-1000%); got ${startLP}.`);
         }
+        const supplyMultiplier = givenSupplyMultiplier ?? this.dollarSupplyMultiplier(info, maxSupplyMultiplier);
         if (supplyMultiplier < 1n || supplyMultiplier > maxSupplyMultiplier) {
             throw new ValidationError("invalid supply multiplier", `supplyMultiplier must be 1-${maxSupplyMultiplier} for ${info.symbol}, got ${supplyMultiplier}.`);
         }
@@ -24258,6 +24268,14 @@ var FactoryModule = class extends BaseModule {
                 gradualAutovest
             }
         };
+    }
+    dollarSupplyMultiplier(info, maxSupplyMultiplier) {
+        const entry = (this.client.addresses.mains ?? []).find((m) => info.key !== null && m.key === info.key || m.main.toLowerCase() === info.main.toLowerCase());
+        const v = entry?.dollarSupplyMultiplier;
+        if (v == null || !Number.isInteger(v) || v < 1)
+            return 1n;
+        const r = BigInt(v);
+        return r > maxSupplyMultiplier ? maxSupplyMultiplier : r;
     }
     async disableFreeze(token) {
         token = toAddress(token, "token");

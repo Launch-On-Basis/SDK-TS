@@ -81,7 +81,11 @@ export interface CreateTokenParams {
   frozen?: boolean | null;
   /** Presale size as a whole-token count (not wei, not pair asset). 0 = no presale. Default 0. */
   presaleTokens?: number | bigint | null;
-  /** Launch supply multiplier: 1 up to the main's maximum (read live; the refusal names it). Default 1. */
+  /**
+   * Launch supply multiplier: 1 up to the main's maximum (read live; the refusal names it). A token launches at 1 pair
+   * unit / supplyMultiplier. Default: the pair asset's USD price from the address book, so the token launches at about
+   * $1 (1 on STASIS, 200 on tNVDA+, 2,500 on tETH+), as the site's create form does; 1 where the book has none.
+   */
   supplyMultiplier?: number | bigint | null;
   /** Holder rewards (paid in the pair asset). Fixed for life. Default false. */
   rewardsEnabled?: boolean | null;
@@ -504,7 +508,7 @@ export class FactoryModule extends BaseModule {
     if (presaleTokens > MAX_UINT256 / 10n ** 18n) {
       throw new ValidationError('presaleTokens', `presaleTokens counts whole tokens and is at most ${MAX_UINT256 / 10n ** 18n}; got ${presaleTokens}.`);
     }
-    const supplyMultiplier = toUint(params.supplyMultiplier ?? 1n, 'supplyMultiplier');
+    const givenSupplyMultiplier = params.supplyMultiplier == null ? null : toUint(params.supplyMultiplier, 'supplyMultiplier');
     const frozen = toBool(params.frozen, 'frozen', false);
     const rewardsEnabled = toBool(params.rewardsEnabled, 'rewardsEnabled', false);
     const autoVest = toBool(params.autoVest, 'autoVest', false);
@@ -544,6 +548,7 @@ export class FactoryModule extends BaseModule {
     if (startLP < 5000n || startLP > 100000n) {
       throw new ValidationError('invalid starting LP', `startLP is basis points of the main's seed, 5000-100000 (50%-1000%); got ${startLP}.`);
     }
+    const supplyMultiplier = givenSupplyMultiplier ?? this.dollarSupplyMultiplier(info, maxSupplyMultiplier);
     if (supplyMultiplier < 1n || supplyMultiplier > maxSupplyMultiplier) {
       throw new ValidationError('invalid supply multiplier', `supplyMultiplier must be 1-${maxSupplyMultiplier} for ${info.symbol}, got ${supplyMultiplier}.`);
     }
@@ -565,6 +570,18 @@ export class FactoryModule extends BaseModule {
         gradualAutovest,
       },
     };
+  }
+
+  /**
+   * The supplyMultiplier that launches a token at about $1 on `info`'s main: the address book's `dollarSupplyMultiplier`
+   * (the pair asset's USD price), at most the main's cap. 1 for a main the book gives none (no request is made).
+   */
+  private dollarSupplyMultiplier(info: MainInfo, maxSupplyMultiplier: bigint): bigint {
+    const entry = (this.client.addresses.mains ?? []).find((m) => (info.key !== null && m.key === info.key) || m.main.toLowerCase() === info.main.toLowerCase());
+    const v = entry?.dollarSupplyMultiplier;
+    if (v == null || !Number.isInteger(v) || v < 1) return 1n;
+    const r = BigInt(v);
+    return r > maxSupplyMultiplier ? maxSupplyMultiplier : r;
   }
 
 

@@ -18,6 +18,11 @@ export interface MainEntry {
   vault: Address;
   pairSymbol?: string;
   pairDecimals?: number;
+  /**
+   * The supplyMultiplier that launches a token at about $1 on this main: the pair asset's USD price, for a pair asset
+   * whose price never moves (a dollar coin, a paper play token). Left out for a live-priced pair asset.
+   */
+  dollarSupplyMultiplier?: number;
 }
 
 /**
@@ -103,7 +108,7 @@ export const ROBINHOOD_ADDRESSES: AddressBook = {
       main: '0x0000000000000000000000000000000000000000',
       pairAsset: '0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168',
       vault: '0x0000000000000000000000000000000000000000',
-      pairSymbol: 'USDG', pairDecimals: 6,
+      pairSymbol: 'USDG', pairDecimals: 6, dollarSupplyMultiplier: 1,
     },
   ],
   defaultMain: 'stasis-usdg',
@@ -140,21 +145,21 @@ export const ROBINHOOD_PAPER_ADDRESSES: AddressBook = {
       main: '0xF67A81FD67f70CE23ef549966d14f09e73A375c2',
       pairAsset: '0x477b7223Ce57f920A5e8F215112362bDA0d2B1f9',
       vault: '0x5ffDf1030160Fc11699fC363711427a2D5B7D669',
-      pairSymbol: 'tUSDG', pairDecimals: 6,
+      pairSymbol: 'tUSDG', pairDecimals: 6, dollarSupplyMultiplier: 1,
     },
     {
       key: 'tnvdaplus-tnvda', label: 'tNVDA+',
       main: '0xDAe1DC94A2780226eF3B67e2b3ACf60BdffCc772',
       pairAsset: '0xc6614201D7789FCB5b7B782D58De19ea8B900821',
       vault: '0x5ffDf1030160Fc11699fC363711427a2D5B7D669',
-      pairSymbol: 'tNVDA', pairDecimals: 18,
+      pairSymbol: 'tNVDA', pairDecimals: 18, dollarSupplyMultiplier: 200,
     },
     {
       key: 'tethplus-teth', label: 'tETH+',
       main: '0xb846F84A3bA5CB18131c3EF1D7cEDFB35ae12ad1',
       pairAsset: '0x7d2F1D4e3Af725CAE4D1b795352f3aB6323B1dED',
       vault: '0x5ffDf1030160Fc11699fC363711427a2D5B7D669',
-      pairSymbol: 'tETH', pairDecimals: 18,
+      pairSymbol: 'tETH', pairDecimals: 18, dollarSupplyMultiplier: 2500,
     },
   ],
   defaultMain: 'stasis-usdg',
@@ -180,7 +185,7 @@ export const ADDRESS_KEYS = [
 ] as const;
 /** Optional keys: absent / zero by default, passed with the `addresses` option only (PY `OPTIONAL_ADDRESS_KEYS`). */
 export const OPTIONAL_ADDRESS_KEYS = ['extraRankedHost'] as const;
-const MAIN_ENTRY_KEYS = new Set(['key', 'label', 'main', 'pairAsset', 'vault', 'pairSymbol', 'pairDecimals']);
+const MAIN_ENTRY_KEYS = new Set(['key', 'label', 'main', 'pairAsset', 'vault', 'pairSymbol', 'pairDecimals', 'dollarSupplyMultiplier']);
 
 function bookAddress(v: unknown, where: string): Address {
   if (typeof v !== 'string' || !ADDRESS_RE.test(v)) {
@@ -209,6 +214,9 @@ function bookMain(m: unknown, i: number): MainEntry {
   if (e.pairDecimals != null && (typeof e.pairDecimals !== 'number' || !Number.isInteger(e.pairDecimals) || e.pairDecimals < 0 || e.pairDecimals > 255)) {
     throw new ValidationError('addresses', `addresses.mains[${i}].pairDecimals must be a whole number 0-255, got ${String(e.pairDecimals)}.`);
   }
+  if (e.dollarSupplyMultiplier != null && (typeof e.dollarSupplyMultiplier !== 'number' || !Number.isInteger(e.dollarSupplyMultiplier) || e.dollarSupplyMultiplier < 1)) {
+    throw new ValidationError('addresses', `addresses.mains[${i}].dollarSupplyMultiplier must be a whole number of at least 1, got ${String(e.dollarSupplyMultiplier)}.`);
+  }
   const out: MainEntry = {
     key: e.key, label: (e.label as string | undefined) ?? e.key,
     main: bookAddress(e.main, `mains[${i}].main`),
@@ -217,6 +225,7 @@ function bookMain(m: unknown, i: number): MainEntry {
   };
   if (e.pairSymbol != null) out.pairSymbol = e.pairSymbol as string;
   if (e.pairDecimals != null) out.pairDecimals = e.pairDecimals as number;
+  if (e.dollarSupplyMultiplier != null) out.dollarSupplyMultiplier = e.dollarSupplyMultiplier as number;
   return out;
 }
 

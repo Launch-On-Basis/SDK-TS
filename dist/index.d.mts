@@ -4870,6 +4870,8 @@ interface ApiConfigMain {
     vault?: string | null;
     /** The highest supply multiplier a token created on this main may use. */
     maxSupplyMultiplier?: number;
+    /** The supplyMultiplier that launches a token at about $1 on this main; null when the pair asset is priced live. */
+    dollarSupplyMultiplier?: number | null;
     usdSource?: string;
     live?: boolean;
 }
@@ -5714,6 +5716,11 @@ interface MainEntry {
     vault: Address;
     pairSymbol?: string;
     pairDecimals?: number;
+    /**
+     * The supplyMultiplier that launches a token at about $1 on this main: the pair asset's USD price, for a pair asset
+     * whose price never moves (a dollar coin, a paper play token). Left out for a live-priced pair asset.
+     */
+    dollarSupplyMultiplier?: number;
 }
 /**
  * Every address the SDK talks to on one chain. A zero address means "not deployed": the module using it throws
@@ -22331,7 +22338,11 @@ interface CreateTokenParams {
     frozen?: boolean | null;
     /** Presale size as a whole-token count (not wei, not pair asset). 0 = no presale. Default 0. */
     presaleTokens?: number | bigint | null;
-    /** Launch supply multiplier: 1 up to the main's maximum (read live; the refusal names it). Default 1. */
+    /**
+     * Launch supply multiplier: 1 up to the main's maximum (read live; the refusal names it). A token launches at 1 pair
+     * unit / supplyMultiplier. Default: the pair asset's USD price from the address book, so the token launches at about
+     * $1 (1 on STASIS, 200 on tNVDA+, 2,500 on tETH+), as the site's create form does; 1 where the book has none.
+     */
     supplyMultiplier?: number | bigint | null;
     /** Holder rewards (paid in the pair asset). Fixed for life. Default false. */
     rewardsEnabled?: boolean | null;
@@ -22586,6 +22597,11 @@ declare class FactoryModule extends BaseModule {
     private uploadTokenMetadata;
     /** Validate params against the create rules (the main first) and build the create struct. */
     private buildCreateParams;
+    /**
+     * The supplyMultiplier that launches a token at about $1 on `info`'s main: the address book's `dollarSupplyMultiplier`
+     * (the pair asset's USD price), at most the main's cap. 1 for a main the book gives none (no request is made).
+     */
+    private dollarSupplyMultiplier;
     /**
      * End the whitelist (frozen) phase early. Token dev only. Refused before any tx when the token is not frozen ('not
      * frozen': never was, the presale target was hit, or the phase already ended): the call would change nothing.
