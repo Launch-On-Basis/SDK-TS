@@ -33,7 +33,7 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "invalid multiplier": "The multiplier must be between 1 and 100.",
       "auto-vest duration 1-990 days": "Auto-vesting must last between 1 and 990 days.",
       "frozen needs presale": "An invite-only market or token needs a presale size above zero.",
-      "invalid starting LP": "Starting liquidity must be between 1,000 and 100,000.",
+      "invalid starting LP": "Starting liquidity must be between 5,000 and 100,000.",
       "invalid supply multiplier": "The supply multiplier is outside what this main token allows.",
       "Wrong fee": "The creation fee sent does not match. Refresh the fee (feeAmount, or 0 for a fee-whitelisted wallet) and try again.",
       "Fee transfer failed": "The creation fee could not be forwarded. Try again later."
@@ -45,7 +45,7 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "invalid multiplier": "The multiplier must be between 1 and 100.",
       "auto-vest duration 1-990 days": "Auto-vesting must last between 1 and 990 days.",
       "frozen needs presale": "An invite-only market or token needs a presale size above zero.",
-      "invalid starting LP": "Starting liquidity must be between 1,000 and 100,000.",
+      "invalid starting LP": "Starting liquidity must be between 5,000 and 100,000.",
       "invalid supply multiplier": "The supply multiplier is outside what this main token allows.",
       "Wrong fee": "The creation fee sent does not match. Refresh the fee (feeAmount, or 0 for a fee-whitelisted wallet) and try again.",
       "Fee transfer failed": "The creation fee could not be forwarded. Try again later."
@@ -924,6 +924,18 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "order too small": "That is too small: a new listing, buy offer or offer against has to be worth at least one unit of this market's main token (about $1 on most markets).",
       "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here."
     },
+    "placeBundleOffer": {
+      "pair unit": "Buying and selling between people isn't available in this market's currency. Not something you can fix here.",
+      "order too small": "That is too small: a new listing, buy offer or offer against has to be worth at least one unit of this market's main token (about $1 on most markets).",
+      "Sets closed": "Not open on this market now: sets, matching and offers against work only on public markets with a fixed close time and at most 150 outcomes, after betting has closed and before the result, while the book is open (offers against: winner-takes-all markets only).",
+      "mask": "Pick at least one answer, and only answers this market has.",
+      "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here."
+    },
+    "sellIntoBuyOffers": {
+      "Book closed": "The order book is closed on this market right now: trading is paused, the market is resolved, or its result may be voided.",
+      "Unlocked shares": "You don't have that much free to sell. Part of it may be in a listing: cancel the listing, or sell less.",
+      "min net": "You would receive less than your minimum, because the buy offers changed. Nothing was sold. Try again."
+    },
     "repriceOrders": {
       "Price needed": "That needs a fixed price from 0.001 to 1,000,000. Once betting on an answer has closed a listing can't follow the pool price, and a listing that follows the pool price can't have its price changed (cancel it and list again)."
     },
@@ -938,6 +950,16 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "offer": "One of those buy offers can't take part: it is done, too small for its part, or short of money after a fee change. Pick another.",
       "bundle": "That offer against can't be filled for that amount: it is done, has less left, or is short of money after a fee change. Fill less, or pick another.",
       "offers short": "Those offers don't pay enough for a full set right now, or would leave you less than your minimum. Nothing was matched."
+    },
+    "fillBundleOffer": {
+      "Sets closed": "Not open on this market now: sets, matching and offers against work only on public markets with a fixed close time and at most 150 outcomes, after betting has closed and before the result, while the book is open (offers against: winner-takes-all markets only).",
+      "set too small": "That size doesn't work here. Every answer has to get a part (try a larger amount), a partial return can't take an answer's last part (return less, or the whole market), and a market with an answer nobody holds, or with nothing left in it, takes no sets.",
+      "above ceiling": "That offer is priced above what it can be filled at right now. Wait, or pick another.",
+      "bundle": "That offer against can't be filled for that amount: it is done, has less left, or is short of money after a fee change. Fill less, or pick another.",
+      "one ask per option": "Give exactly one listing for each outcome of the offer against, in outcome order.",
+      "asks above the bundle": "Those listings cost more than the offer against pays. Pick cheaper listings, or fill less.",
+      "min leftover": "You would keep less than your minimum from this fill. Nothing was filled. Try again.",
+      "ask": "One of those listings can't be used: it is done, on another answer, follows the pool price, belongs to the buyer, or is too small for its part. Pick another."
     },
     "*": {
       "Invalid proposed": "Listed shares can't be bought while the market might be voided (INVALID is proposed or backed by a vote)."
@@ -1015,6 +1037,11 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "pair unit": "Buying and selling between people isn't available in this market's currency. Not something you can fix here.",
       "order too small": "That is too small: a new listing, buy offer or offer against has to be worth at least one unit of this market's main token (about $1 on most markets).",
       "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here."
+    },
+    "sellIntoBuyOffers": {
+      "Book closed": "The order book is closed on this market right now: trading is paused, the market is resolved, or its result may be voided.",
+      "Unlocked shares": "You don't have that much free to sell. Part of it may be in a listing: cancel the listing, or sell less.",
+      "min net": "You would receive less than your minimum, because the buy offers changed. Nothing was sold. Try again."
     },
     "repriceOrders": {
       "Price needed": "That needs a fixed price from 0.001 to 1,000,000. Once betting on an answer has closed a listing can't follow the pool price, and a listing that follows the pool price can't have its price changed (cancel it and list again)."
@@ -1287,7 +1314,7 @@ export const ERROR_MAP: Record<string, Record<string, Record<string, string>>> =
       "unknown pair": "This token's main token is not registered with the swap, or its pair is paused.",
       "auto-vest duration 1-990 days": "Auto-vesting must last between 1 and 990 days.",
       "frozen needs presale": "An invite-only market or token needs a presale size above zero.",
-      "invalid starting LP": "Starting liquidity must be between 1,000 and 100,000.",
+      "invalid starting LP": "Starting liquidity must be between 5,000 and 100,000.",
       "invalid supply multiplier": "The supply multiplier is outside what this main token allows.",
       "Wrong fee": "The creation fee sent does not match. Refresh the fee (feeAmount, or 0 for a fee-whitelisted wallet) and try again.",
       "not recyclable": "This wallet's rewards cannot be recycled yet: it must be flagged and 7 days must pass.",
@@ -1779,6 +1806,11 @@ export const NO_REASON_HINTS: Record<string, Record<string, string[]>> = {
       "This market is settled. Listings can't be changed now.",
       "One of those listings isn't yours, or doesn't exist.",
       "Give one price for each listing."
+    ],
+    "placeBundleOffer": [
+      "A bet against needs an amount above zero and a price from 0.001 to 1,000,000.",
+      "This market's token is still in its presale and only wallets on its list can buy. Your wallet is not on the list.",
+      "Approve the market's currency first, and make sure you hold enough."
     ],
     "cancelBundleOffer": [
       "This isn't your offer against outcomes (or it does not exist), or there is nothing left in it to return."

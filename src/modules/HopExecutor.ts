@@ -3,6 +3,7 @@ import type { BasisClient } from '../BasisClient';
 import { HopExecutorAbi } from '../abis';
 import { isZeroAddress } from '../config/addresses';
 import { BaseModule } from '../core/BaseModule';
+import { ValidationError } from '../core/errors';
 import { optionKeys, optsOf } from '../core/opts';
 import { decodeRevert } from '../core/revert';
 import { toAddress, toBool, toUint } from '../core/units';
@@ -76,8 +77,11 @@ export interface HopCapCheck {
    * carries over the window of about 12 s), within the full caps `caps` on a chain whose contract block is its own.
    */
   fits: boolean;
-  /** 'above cap' when it does not fit (the revert the swap would give), else null. */
-  blocked: 'above cap' | null;
+  /**
+   * 'no route' when the executor has no route for the pair (its caps read 0 / 0: a route always has caps), 'above cap'
+   * when the amount does not fit (the revert the swap would give), else null.
+   */
+  blocked: 'above cap' | 'no route' | null;
   caps: HopCaps;
   capsLeft: HopCapsLeft;
   /**
@@ -190,8 +194,12 @@ export class HopExecutorModule extends BaseModule {
     const within = (inCap: bigint, outCap: bigint) => x <= inCap && (out === undefined || out <= outCap);
     const full = within(maxIn, maxOut);
     const left = within(inLeft, outLeft);
-    const fits = this.client.chainConfig.contractBlockIsL1 === true ? left : full;
-    return { fits, blocked: fits ? null : 'above cap', caps: { maxIn, maxOut }, capsLeft: { inLeft, outLeft }, busy: full && !left };
+    const noRoute = maxIn === 0n && maxOut === 0n;
+    const fits = !noRoute && (this.client.chainConfig.contractBlockIsL1 === true ? left : full);
+    return {
+      fits, blocked: noRoute ? 'no route' : fits ? null : 'above cap', caps: { maxIn, maxOut }, capsLeft: { inLeft, outLeft },
+      busy: !noRoute && full && !left,
+    };
   }
 
   /** Number of routes. */
@@ -199,11 +207,26 @@ export class HopExecutorModule extends BaseModule {
     return this.publicClient.readContract({ address: this.address, abi: HopExecutorAbi, functionName: 'routeCount' });
   }
 
-  /** The i-th route with its hops and caps (the order can change). `i` a whole number. */
+  /**
+   * The i-th route with its hops and caps (the order can change). `i` a whole number; an index past the last route is
+   * ValidationError('index'), naming how many routes there are (none on an executor without routes).
+   */
   async routeAt(i: bigint | number): Promise<HopRoute> {
-    const [tokenIn, tokenOut, hops, maxIn, maxOut] = await this.publicClient.readContract({
-      address: this.address, abi: HopExecutorAbi, functionName: 'routeAt', args: [toUint(i, 'index')],
-    });
+    const index = toUint(i, 'index');
+    const read = () => this.publicClient.readContract({ address: this.address, abi: HopExecutorAbi, functionName: 'routeAt', args: [index] });
+    let row: Awaited<ReturnType<typeof read>>;
+    try {
+      row = await read();
+    } catch (e) {
+      const n = await this.routeCount();
+      if (index >= n) {
+        throw new ValidationError('index', n === 0n
+          ? 'The hop executor has no routes: there is no outside exchange route to read.'
+          : `No route at index ${index}: the hop executor has ${n} route${n === 1n ? '' : 's'} (index 0 to ${n - 1n}).`);
+      }
+      throw e;
+    }
+    const [tokenIn, tokenOut, hops, maxIn, maxOut] = row;
     return { tokenIn, tokenOut, hops: hops.map(toHop), maxIn, maxOut };
   }
 

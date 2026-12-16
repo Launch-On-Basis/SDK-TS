@@ -2661,13 +2661,14 @@ interface MarketResolution {
         veto: RawAmount | null;
     } | null;
     /**
-     * When a proposal is accepted (unix s): `house` = BASIS house wallets, 0 = any result at any time on a dated market,
-     * so a market can have a live proposal before its close; `public` = every other wallet, from the results time (after
-     * the house window once betting has closed). Both 0 on an open-ended market. null once a proposal stands.
+     * When a proposal is accepted (unix s): `house` = BASIS house wallets, always null (any result at any time, so a
+     * dated market can have a live proposal before its close); `public` = every other wallet, from the results time
+     * (after the house window once betting has closed). A field is null when proposing is open right away (the house
+     * always; everyone on an open-ended market or one whose result can come any time). null once a proposal stands.
      */
     canProposeAt: {
-        house: number;
-        public: number;
+        house: number | null;
+        public: number | null;
     } | null;
     proposal: {
         proposer: string;
@@ -7957,7 +7958,11 @@ declare class MainsModule extends BaseModule {
     private get swap();
     /** Address-book entry of the default main. */
     private defaultEntry;
-    /** Every main (paused ones included; mains are never removed from the list). */
+    /**
+     * Every main (paused ones included; mains are never removed from the list), the live ones first: active mains the
+     * address book lists, then other active mains, then paused ones (the book's first). A lookup by symbol over this
+     * list (`find`) so lands on the live main when a paused one shares its symbol (a main replaced by a new deployment).
+     */
     list(): Promise<MainInfo[]>;
     /** The default main (from the address book; it cannot be read on chain). */
     default(): Promise<MainInfo>;
@@ -7992,6 +7997,11 @@ declare class MainsModule extends BaseModule {
     addressOf(mainOrKey: MainRef): Address;
     private load;
 }
+/**
+ * The mains in lookup order (a stable sort): active before paused (`active`: the pair is on), and within each the ones
+ * the address book lists (`key` set) before the others. PY: `_rank_mains`.
+ */
+declare function rankMains(mains: readonly MainInfo[]): MainInfo[];
 
 declare const AggregatorV3Abi: readonly [{
     readonly inputs: readonly [];
@@ -14657,6 +14667,86 @@ declare const TrancheMarketAbi: readonly [{
     }, {
         readonly indexed: true;
         readonly internalType: "uint256";
+        readonly name: "bundleId";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "buyer";
+        readonly type: "address";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "mask";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "units";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "price";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "escrow";
+        readonly type: "uint256";
+    }];
+    readonly name: "BundleOfferCreated";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "uint256";
+        readonly name: "bundleId";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "filler";
+        readonly type: "address";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "units";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "base";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "buyerPaid";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "leftover";
+        readonly type: "uint256";
+    }];
+    readonly name: "BundleOfferFilled";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "uint256";
         readonly name: "offerId";
         readonly type: "uint256";
     }, {
@@ -14706,6 +14796,56 @@ declare const TrancheMarketAbi: readonly [{
         readonly type: "uint256";
     }];
     readonly name: "BuyOfferCreated";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "uint256";
+        readonly name: "offerId";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "seller";
+        readonly type: "address";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "amount";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "base";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "address";
+        readonly name: "buyer";
+        readonly type: "address";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "buyerPaid";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "sellerNet";
+        readonly type: "uint256";
+    }];
+    readonly name: "BuyOfferFilled";
     readonly type: "event";
 }, {
     readonly anonymous: false;
@@ -16136,6 +16276,40 @@ declare const TrancheMarketAbi: readonly [{
         readonly name: "marketToken";
         readonly type: "address";
     }, {
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly internalType: "uint256[]";
+        readonly name: "offerIds";
+        readonly type: "uint256[]";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "shares";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "address";
+        readonly name: "seller";
+        readonly type: "address";
+    }];
+    readonly name: "quoteSellIntoBuyOffers";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "sold";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "net";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
         readonly internalType: "uint16";
         readonly name: "fractionBps";
         readonly type: "uint16";
@@ -16150,6 +16324,40 @@ declare const TrancheMarketAbi: readonly [{
     }];
     readonly name: "redeem";
     readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly internalType: "uint256[]";
+        readonly name: "offerIds";
+        readonly type: "uint256[]";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "shares";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "minNet";
+        readonly type: "uint256";
+    }];
+    readonly name: "sellIntoBuyOffers";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "sold";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "net";
+        readonly type: "uint256";
+    }];
     readonly stateMutability: "nonpayable";
     readonly type: "function";
 }, {
@@ -16191,6 +16399,32 @@ declare const TrancheMarketAbi: readonly [{
         readonly type: "uint256";
     }];
     readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "bundleId";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256[]";
+        readonly name: "askIds";
+        readonly type: "uint256[]";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "units";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "minLeftover";
+        readonly type: "uint256";
+    }];
+    readonly name: "fillBundleOffer";
+    readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
     readonly type: "function";
 }, {
     readonly inputs: readonly [{
@@ -16246,6 +16480,32 @@ declare const TrancheMarketAbi: readonly [{
     }];
     readonly name: "mintSet";
     readonly outputs: readonly [];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "mask";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "units";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "price";
+        readonly type: "uint256";
+    }];
+    readonly name: "placeBundleOffer";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "bundleId";
+        readonly type: "uint256";
+    }];
     readonly stateMutability: "nonpayable";
     readonly type: "function";
 }, {
@@ -16379,6 +16639,56 @@ declare const TrancheMarketPrivateAbi: readonly [{
         readonly type: "uint256";
     }];
     readonly name: "BuyOfferCreated";
+    readonly type: "event";
+}, {
+    readonly anonymous: false;
+    readonly inputs: readonly [{
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "uint256";
+        readonly name: "offerId";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: true;
+        readonly internalType: "address";
+        readonly name: "seller";
+        readonly type: "address";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "amount";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "base";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "address";
+        readonly name: "buyer";
+        readonly type: "address";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "buyerPaid";
+        readonly type: "uint256";
+    }, {
+        readonly indexed: false;
+        readonly internalType: "uint256";
+        readonly name: "sellerNet";
+        readonly type: "uint256";
+    }];
+    readonly name: "BuyOfferFilled";
     readonly type: "event";
 }, {
     readonly anonymous: false;
@@ -17523,6 +17833,74 @@ declare const TrancheMarketPrivateAbi: readonly [{
     readonly outputs: readonly [{
         readonly internalType: "uint256";
         readonly name: "offerId";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "nonpayable";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly internalType: "uint256[]";
+        readonly name: "offerIds";
+        readonly type: "uint256[]";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "shares";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "address";
+        readonly name: "seller";
+        readonly type: "address";
+    }];
+    readonly name: "quoteSellIntoBuyOffers";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "sold";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "net";
+        readonly type: "uint256";
+    }];
+    readonly stateMutability: "view";
+    readonly type: "function";
+}, {
+    readonly inputs: readonly [{
+        readonly internalType: "address";
+        readonly name: "marketToken";
+        readonly type: "address";
+    }, {
+        readonly internalType: "uint8";
+        readonly name: "outcomeId";
+        readonly type: "uint8";
+    }, {
+        readonly internalType: "uint256[]";
+        readonly name: "offerIds";
+        readonly type: "uint256[]";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "shares";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "minNet";
+        readonly type: "uint256";
+    }];
+    readonly name: "sellIntoBuyOffers";
+    readonly outputs: readonly [{
+        readonly internalType: "uint256";
+        readonly name: "sold";
+        readonly type: "uint256";
+    }, {
+        readonly internalType: "uint256";
+        readonly name: "net";
         readonly type: "uint256";
     }];
     readonly stateMutability: "nonpayable";
@@ -19919,7 +20297,11 @@ declare abstract class MarketsBase extends BaseModule {
      * options object is `ValidationError('options')`, before any read.
      */
     redeem(market: Address, opts?: RedeemOptions | null): Promise<RedeemResult>;
-    /** End the market token's whitelist (frozen) phase. Creator only. `frozen` is false once the token logged `FreezeLifted`. */
+    /**
+     * End the market token's whitelist (frozen) phase. Creator only. A market that is not frozen (its presale over, or
+     * never invite-only) is refused before sending ('not frozen': nothing would change). `frozen` is false once the token
+     * logged `FreezeLifted`.
+     */
     disableFreeze(market: Address): Promise<MarketDisableFreezeResult>;
     /**
      * A whitelist tag (a label stored on chain with the entries): left out or null = '' (as None in PY), else a string
@@ -21442,6 +21824,14 @@ interface AgentConfig {
     /** Registration-file `services`; default `[{ name: 'web', endpoint: <the BASIS site of the client's API> }]`. */
     services?: AgentService[];
 }
+/** `agent.register` options. */
+interface AgentRegisterOptions {
+    /**
+     * Mint an identity although the signer already holds one (an identity of another protocol, for example). A real
+     * boolean, default false: a wallet with an identity is refused ('agentHasIdentity').
+     */
+    newIdentity?: boolean | null;
+}
 /**
  * Outcome of `agent.register` / `agent.registerAndSync` / `agent.update`. Nothing is thrown once the tx is confirmed.
  */
@@ -21758,8 +22148,11 @@ declare class AgentIdentityModule extends BaseModule {
      * errors from those checks. A receipt that cannot be read after sending throws `TxNotConfirmedError` whose `note`
      * says to call `registerAndSync(config, txHash)` once the tx is mined (the agentId, and so `POST /api/agents`, comes
      * from the receipt); calling `register` again would mint a second identity.
+     * A wallet that already holds an ERC-8004 identity is refused before the tx (ValidationError `agentHasIdentity`,
+     * nothing sent): `registerAndSync(config)` returns or records the BASIS one, and `opts.newIdentity: true` mints another
+     * on purpose (for a wallet whose identity belongs to another protocol).
      */
-    register(config?: AgentConfig): Promise<AgentRegisterResult>;
+    register(config?: AgentConfig, opts?: AgentRegisterOptions | null): Promise<AgentRegisterResult>;
     /**
      * The owner of agent `agentId`, or null when the registry reverts the read (no such token: on a node a block or two
      * behind, an identity minted just now). Other errors (RPC) are thrown.
@@ -21930,7 +22323,7 @@ interface CreateTokenParams {
      */
     hybridMultiplier: number | bigint;
     /**
-     * Launch liquidity in basis points of the main's seed: 1000-100000, i.e. 10% to 1000%. Higher also means a larger
+     * Launch liquidity in basis points of the main's seed: 5000-100000, i.e. 50% to 1000%. Higher also means a larger
      * launch supply (see `reversed`).
      */
     startLP: number | bigint;
@@ -22460,8 +22853,11 @@ interface HopCapCheck {
      * carries over the window of about 12 s), within the full caps `caps` on a chain whose contract block is its own.
      */
     fits: boolean;
-    /** 'above cap' when it does not fit (the revert the swap would give), else null. */
-    blocked: 'above cap' | null;
+    /**
+     * 'no route' when the executor has no route for the pair (its caps read 0 / 0: a route always has caps), 'above cap'
+     * when the amount does not fit (the revert the swap would give), else null.
+     */
+    blocked: 'above cap' | 'no route' | null;
     caps: HopCaps;
     capsLeft: HopCapsLeft;
     /**
@@ -22520,7 +22916,10 @@ declare class HopExecutorModule extends BaseModule {
     checkCaps(tokenIn: Address, tokenOut: Address, amountIn: bigint | number, grossOut?: bigint | number | null, opts?: CheckCapsOptions | null): Promise<HopCapCheck>;
     /** Number of routes. */
     routeCount(): Promise<bigint>;
-    /** The i-th route with its hops and caps (the order can change). `i` a whole number. */
+    /**
+     * The i-th route with its hops and caps (the order can change). `i` a whole number; an index past the last route is
+     * ValidationError('index'), naming how many routes there are (none on an executor without routes).
+     */
     routeAt(i: bigint | number): Promise<HopRoute>;
     /**
      * Every route (`routeCount` + `routeAt`). `withCapsLeft` adds each route's `inLeft` / `outLeft` now (`capsLeft`, null
@@ -23638,6 +24037,8 @@ declare class PaperModule extends BaseModule {
 
 /** Sell orders one sweep takes at most (about 360k gas each on the full fee path; the contract sets no limit). */
 declare const MAX_SWEEP_ORDERS = 25;
+/** Buy offers one sale into them takes at most (about 430k gas each on the full fee path; the contract sets no limit). */
+declare const MAX_SALE_OFFERS = 24;
 /** A market host: `'public'` (`addresses.tranche`), `'private'` (`addresses.tranchePrivate`) or a host address. */
 /**
  * A null option (or null options) is left out, as None in PY: the default applies. Every method below takes `opts` null;
@@ -23778,6 +24179,156 @@ interface CancelAgainstOfferResult extends TxResult {
     offerId: bigint;
     /** What came back (read from the cancel's event; null when the event is missing). */
     refund: Amount | null;
+}
+/** Why a sale into buy offers, or an offer against outcomes, would be refused now (the rule a write would throw). */
+interface BookBlock {
+    reason: string;
+    message: string;
+}
+interface QuoteSellIntoBuyOffersOptions extends HostOptions {
+    /**
+     * The buy offers to sell into, in the order given (at most 24, none twice). Left out: the outcome's offers that can
+     * take a sale now (open, at or under the book's cap, not the seller's own), the best price first, as many as the
+     * shares need.
+     */
+    offerIds?: readonly (bigint | number)[] | null;
+    /** Whose shares and earn-back the quote takes. Default: the signer. */
+    seller?: Address | null;
+}
+/** `quoteSellIntoBuyOffers`: what selling `shares` into buy offers pays now. */
+interface SellIntoBuyOffersQuote {
+    outcome: number;
+    /** The shares asked (raw, 18 decimals). */
+    shares: bigint;
+    /** The buy offers the sale goes into, in order. */
+    offerIds: bigint[];
+    /** Shares the offers take (raw, 18 decimals): at most `shares`. */
+    sold: bigint;
+    /** What the seller receives: each offer's whole price (plus any buyer's fee the seller earns back as a set minter). */
+    net: Amount;
+    /** Why `sellIntoBuyOffers` would refuse it now, or null. */
+    blocked: BookBlock | null;
+}
+interface SellIntoBuyOffersOptions extends HostOptions {
+    /** The buy offers to sell into, in order (at most 24, none twice). Left out: picked as `quoteSellIntoBuyOffers` does. */
+    offerIds?: readonly (bigint | number)[] | null;
+    /** The least pair asset to receive (raw, never 0). Default: the quote less the slippage. */
+    minNet?: bigint | null;
+    slippageBps?: number | null;
+}
+/** One sale into a buy offer (`BuyOfferFilled`). Shares raw (18 decimals); money in the market's pair asset. */
+interface OfferSale {
+    offerId: bigint;
+    buyer: Address;
+    /** Shares sold into it. */
+    amount: bigint;
+    /** The offer's price for them. */
+    base: Amount;
+    /** What its buyer paid: the price plus their fee. */
+    buyerPaid: Amount;
+    /** What you received: the price, plus any part of the buyer's fee you earned back. */
+    sellerNet: Amount;
+}
+interface SellIntoBuyOffersResult extends TxResult {
+    outcome: number;
+    offerIds: bigint[];
+    /** The floor sent. */
+    minNet: Amount;
+    /** Shares sold (the sales' amounts; null when the logs show none). */
+    sold: bigint | null;
+    /** What you received (null when the logs show none). */
+    net: Amount | null;
+    /** Each sale, in log order (`BuyOfferFilled`). */
+    sales: OfferSale[];
+}
+interface QuoteAgainstOfferOptions {
+    /** Whose fee and whitelist the quote takes. Default: the signer. */
+    buyer?: Address | null;
+}
+/** `quoteAgainstOffer`: what an offer against outcomes locks, and whether it could fill now. */
+interface AgainstOfferQuote {
+    market: Address;
+    /** The outcomes it is against. */
+    against: number[];
+    /** The outcomes it pays on: every other outcome. */
+    outcomes: number[];
+    /** Payout wanted (raw market tokens, 18 decimals). */
+    units: bigint;
+    /** The price: pair asset per unit of payout, scaled by 1e18. */
+    pricePerUnit: bigint;
+    /** The price of the payout (units x price), the buyer's fee on it, and what is locked (both). */
+    cost: Amount;
+    fee: Amount;
+    escrow: Amount;
+    /** The most a unit of payout fills at now (pair asset per unit, 1e18 scale): 99% of a market token at its live price. */
+    ceiling: bigint;
+    /** The price is at or under `ceiling`: it can fill now. Above it, the offer waits. */
+    fillsNow: boolean;
+    /** Why `placeAgainstOffer` would refuse it now, or null. */
+    blocked: BookBlock | null;
+}
+interface PlaceAgainstOfferResult extends TxResult {
+    /** The new offer's id (null when the event is missing): cancel it with `cancelAgainstOffer`. */
+    offerId: bigint | null;
+    against: number[];
+    outcomes: number[];
+    units: bigint;
+    pricePerUnit: bigint;
+    /** The money locked (from the event; the quote when the event is missing). */
+    escrow: Amount;
+}
+interface QuoteFillAgainstOfferOptions {
+    /**
+     * One sell order per outcome the offer pays on, in outcome order. Left out: for each of those outcomes the cheapest
+     * priced sell order that holds enough shares for its leg and is not the offer buyer's own.
+     */
+    askIds?: readonly (bigint | number)[] | null;
+}
+/** One leg of a fill of an offer against outcomes: the shares one sell order hands to the offer's buyer. */
+interface AgainstFillLeg {
+    outcome: number;
+    orderId: bigint;
+    seller: Address;
+    /** Shares of the outcome (raw, 18 decimals). */
+    shares: bigint;
+    /** The order's price for them (before the buyer's fee, which the offer pays). */
+    cost: Amount;
+}
+/** `quoteFillAgainstOffer`: what filling `units` of an offer against outcomes from sell orders leaves the filler. */
+interface FillAgainstOfferQuote {
+    offerId: bigint;
+    buyer: Address;
+    outcomes: number[];
+    /** Payout units filled (raw market tokens). */
+    units: bigint;
+    /** The sell orders used, in outcome order (empty when blocked before they were picked). */
+    askIds: bigint[];
+    legs: AgainstFillLeg[];
+    /** What the offer pays for these units (before its buyer's fee). */
+    pays: Amount;
+    /** What the sell orders cost together. */
+    spent: Amount;
+    /** What you keep: `pays - spent`. */
+    leftover: Amount;
+    /** Why `fillAgainstOffer` would refuse it now, or null. */
+    blocked: BookBlock | null;
+}
+interface FillAgainstOfferOptions extends QuoteFillAgainstOfferOptions {
+    /** The least pair asset to keep (raw). Default: the quoted leftover (sell orders repriced meanwhile revert the fill). */
+    minLeftover?: bigint | null;
+}
+interface FillAgainstOfferResult extends TxResult {
+    offerId: bigint;
+    units: bigint;
+    askIds: bigint[];
+    /** The floor sent. */
+    minLeftover: Amount;
+    /** The legs filled (`OrderFilled`, buyer = the offer's buyer). */
+    fills: OrderFill[];
+    /** What the offer paid for the units, its buyer's fee included, and what you kept (`BundleOfferFilled`; null when missing). */
+    pays: Amount | null;
+    buyerPaid: Amount | null;
+    leftover: Amount | null;
 }
 /** One change of `repriceOrders`: a sell order of yours and its new price. */
 interface RepriceChange {
@@ -24068,6 +24619,83 @@ declare class OrderBookModule extends BaseModule {
      * (`cancelAgainstOffer`), also after the result. None on a private market.
      */
     getAgainstOffers(market: Address, opts?: GetAgainstOffersOptions | null): Promise<AgainstOffer[]>;
+    /**
+     * What selling `shares` of `outcome` (raw bigint, 18 decimals, or a human number/string) into buy offers pays now:
+     * the offers it goes into (`opts.offerIds`, or picked: the outcome's offers that can take a sale now, the best price
+     * first, as many as the shares need, at most 24), the shares they take and what you receive (each offer's whole
+     * price; the buyers pay their own fee). `blocked` says why `sellIntoBuyOffers` would refuse it now: 'host paused',
+     * 'market resolved', 'Book closed' (the market might be voided), 'Unlocked shares' (you hold fewer unlisted shares),
+     * 'no buy offers' (none takes a sale now). Both hosts.
+     */
+    quoteSellIntoBuyOffers(market: Address, outcome: number, shares: bigint | number | string, opts?: QuoteSellIntoBuyOffersOptions | null): Promise<SellIntoBuyOffersQuote>;
+    /**
+     * Sell `shares` of `outcome` (raw bigint, 18 decimals, or a human number/string) into the buy offers waiting on it:
+     * each offer pays its whole price, and its buyer pays their fee on top out of its locked money. The offers are
+     * `opts.offerIds` (in that order, at most 24) or picked as `quoteSellIntoBuyOffers` does; an offer that can no longer
+     * take a sale when it lands is passed over, as on chain. `minNet` (the least pair asset to receive) defaults to the
+     * quote less the slippage; an explicit one above the quote is refused ('minNet'). Refused before sending: the
+     * quote's `blocked` reasons, `offerIds` not 1 to 24 whole numbers without repeats ('offerIds'), a host that cannot
+     * take the buyers' fees ('convert closed', 'pair not active'), a paused pair asset ('pair asset paused'). Shares in
+     * sell orders are locked: cancel those to sell them here. Both hosts.
+     */
+    sellIntoBuyOffers(market: Address, outcome: number, shares: bigint | number | string, opts?: SellIntoBuyOffersOptions | null): Promise<SellIntoBuyOffersResult>;
+    /**
+     * A sale of `amount` shares of `outcome` by `seller`: the offers (given, else picked), the host's own quote, and why
+     * it would be refused now.
+     */
+    private saleQuote;
+    /**
+     * What an offer against `against` (one outcome or a list: the offer pays if any other outcome wins) for `units` of
+     * payout (raw market tokens, or a human number/string) at `pricePerUnit` (pair asset per unit of payout: a
+     * number/string like 0.4, or a bigint scaled by 1e18) would lock: the price of the payout plus the buyer's fee, the
+     * most a unit fills at now, and `blocked` when `placeAgainstOffer` would refuse it. Inputs as `placeAgainstOffer`.
+     */
+    quoteAgainstOffer(market: Address, against: number | readonly number[], units: bigint | number | string, pricePerUnit: number | string | bigint, opts?: QuoteAgainstOfferOptions | null): Promise<AgainstOfferQuote>;
+    /**
+     * Bet against outcomes: offer to buy a payout of `units` market tokens (raw, or a human number/string) if any outcome
+     * but `against` wins (one outcome, "NO on it", or a list), at `pricePerUnit` of the pair asset per unit of payout (a
+     * number/string like 0.4, or a bigint scaled by 1e18; 0.001 to 1,000,000). Public winner-takes-all markets, once
+     * betting has closed. Locks the price of the payout plus your fee (approved to the host with a little headroom for a
+     * fee change); sellers of the other outcomes fill it, all of them together or not at all, and part of it can fill. It
+     * fills only while its price is at or under 99% of a market token at its live price (`quoteAgainstOffer().ceiling`):
+     * above it, it waits. Worth at least one unit of the market's main. Cancel it with `cancelAgainstOffer` (also what is
+     * left after the result: nothing refunds an open offer by itself). Refused before the approval: `against` not a list
+     * of 1 or more outcomes without repeats that leaves at least one outcome ('against' / 'outcome'), sets not open on the
+     * market ('Sets closed', naming why: a private, open-ended or podium market, betting still open, paused, resolved,
+     * the book stopped, more than 150 outcomes), a presale token without your wallet on its whitelist ('not
+     * whitelisted'), the pair asset's decimals ('pair unit'), 'order too small', the balance ('insufficient balance'), a
+     * paused pair asset.
+     */
+    placeAgainstOffer(market: Address, against: number | readonly number[], units: bigint | number | string, pricePerUnit: number | string | bigint): Promise<PlaceAgainstOfferResult>;
+    /** The figures and refusals of an offer against `list` on `market` (the public host), for `buyer`. */
+    private againstQuote;
+    /**
+     * Why offers against outcomes can't be placed or filled on `market` now ('Sets closed', naming why), or null: the host
+     * paused, the market resolved, open-ended, betting still open (before `endTime`), the book stopped, more than 150
+     * outcomes, or (placing only, `n` given) a podium market (a payout by place has no single price).
+     */
+    private againstBlock;
+    /**
+     * What filling `units` of offer against outcomes `offerId` (raw market tokens of payout, a human number/string, or
+     * 'max': all it has left that its money pays for) from sell orders leaves you: one priced sell order per outcome it
+     * pays on (`opts.askIds`, in outcome order, or the cheapest that hold enough), each handing the offer's buyer the
+     * shares that pay those units if its outcome wins, at the order's price. The offer pays its price for the units (its
+     * buyer pays their fee on top); you keep what the orders leave of it. You pay nothing but gas, and you may be the
+     * seller of the orders yourself. `blocked` says why `fillAgainstOffer` would refuse it now.
+     */
+    quoteFillAgainstOffer(market: Address, offerId: bigint | number, units: bigint | number | string, opts?: QuoteFillAgainstOfferOptions | null): Promise<FillAgainstOfferQuote>;
+    /**
+     * Fill `units` of an offer against outcomes from sell orders (see `quoteFillAgainstOffer`): you keep what the orders
+     * leave of the offer's price, at least `minLeftover` (default: the quoted leftover, so an order repriced meanwhile
+     * makes it revert instead of leaving you less). Nothing to approve: the offer's locked money pays the sellers.
+     * Refused before sending: the quote's `blocked` reasons ('Sets closed', 'bundle': done, more units than it has left
+     * or its money pays for, 'above ceiling': its price is above what a unit fills at now, 'set too small', 'ask' / 'no
+     * ask' / 'one ask per option', 'asks above the bundle'), an explicit `minLeftover` above the quote ('minLeftover'), a
+     * host that cannot take the fees ('convert closed', 'pair not active'), a paused pair asset.
+     */
+    fillAgainstOffer(market: Address, offerId: bigint | number, units: bigint | number | string, opts?: FillAgainstOfferOptions | null): Promise<FillAgainstOfferResult>;
+    /** A fill of offer against outcomes `id`: the units, the legs (given orders, else the cheapest that fit), the money, and why it would be refused. */
+    private fillQuote;
     /**
      * New prices for your sell orders, in one transaction: each `{ orderId, pricePerShare }` (0.001 to 1,000,000 of the
      * pair asset per share, never 0). The shares stay listed and the orders keep their ids. Refused before sending:
@@ -24672,7 +25300,7 @@ interface MintSetQuote {
     highCost: boolean;
     /** The `minTokens` `mintSet` would send: `netTokens` less the client's trade slippage. */
     minTokens: bigint;
-    /** Why `mintSet` would refuse it now (sets closed, under the minimum, a presale whitelist, an empty market), or null. */
+    /** Why `mintSet` would refuse it now (under the minimum, a presale whitelist, an empty market), or null. */
     blocked: SetBlock | null;
 }
 interface MintSetOptions {
@@ -24883,7 +25511,9 @@ declare class PredictionMarketsModule extends MarketsBase {
      * tokens it converts to, your fee, the set's size and share of the pot, its value at the live price, what the fee and
      * the price impact cost you (paid in the pair asset), and `blocked` when `mintSet` would refuse it now. `input`: the
      * market's pair asset (default), its main, or the market token. Public markets only ('Sets closed' for a private one).
-     * Large sets lose more to price impact than several small ones (`largeSet`, `highCost`).
+     * Refused ('Sets closed', naming why) while sets cannot trade: betting still open, the market open-ended, resolved or
+     * paused, the book stopped, more than 150 outcomes. Large sets lose more to price impact than several small ones
+     * (`largeSet`, `highCost`).
      */
     quoteMintSet(market: Address, amount: bigint | number | string, opts?: QuoteMintSetOptions | null): Promise<MintSetQuote>;
     private mintQuote;
@@ -25153,12 +25783,16 @@ declare class PrivateMarketsModule extends MarketsBase {
     /** Tie bits of the result, via `getRanking(market, finalKey)`. */
     getFinalTieMask(market: Address): Promise<bigint>;
     /**
-     * May `user` bet on this invite-only market? The creator is always allowed (set at creation, with
-     * no `PrivateBuyerSet` event). The whole invite list is in the API: `client.api.getMarket(market).invited` /
-     * `invitedCount` (built from `PrivateBuyerSet`, so it never lists the creator); a wallet's voter and buyer roles:
-     * `client.api.getWalletRoles(wallet).privateMarkets`.
+     * Does the invite rule let `user` bet on this private market? True on a market that is not invite-only (anyone may
+     * bet there); on an invite-only one, true for an invited wallet and for the creator (always allowed, set at creation,
+     * with no `PrivateBuyerSet` event). Only the invite rule: whether betting is open now is `checkBuy`'s answer. A market
+     * not on the private host: ValidationError('unknown market'). The whole invite list is in the API:
+     * `client.api.getMarket(market).invited` / `invitedCount` (built from `PrivateBuyerSet`, so it never lists the
+     * creator); a wallet's voter and buyer roles: `client.api.getWalletRoles(wallet).privateMarkets`.
      */
     canUserBuy(market: Address, user: Address): Promise<boolean>;
+    /** The host's invite list: `user` invited to (or the creator of) invite-only `market`. */
+    private invited;
     /**
      * The voter panel with every voter's vote (key, ranking, INVALID), the first vote time, the window and its end,
      * and the final key. Reads only. The invite list is in the API (`client.api.getMarket(market).invited`; the creator
@@ -27372,4 +28006,4 @@ declare function classifyError(err: unknown, ctx?: RevertContext | null): BasisC
 /** True if the error's revert reason or custom error name equals `name`. */
 declare function isRevertNamed(err: unknown, name: string): boolean;
 
-export { ADDRESS_KEYS, AGENT_SYNC_ROUTE, AGENT_SYNC_TITLE, type ActionCheck, type ActivityFilterType, type ActivityRow, type ActivityRowType, type AddToRewardsResult, type AddTokensToVestingResult, type AddressBook, type AdvanceRoundOptions, type AdvanceRoundResult, type AgainstOffer, type Agent, type AgentApplied, type AgentConfig, AgentIdentityModule, type AgentList, type AgentLookup, type AgentManifest, AgentOnboardingError, type AgentRegisterResult, type AgentRegistration, type AgentRegistrationRef, type AgentService, type AgentSyncMessageParams, type AgentSyncPayload, AggregatorV3Abi, type AiPluginManifest, type AmmLeg, type Amount, type AmountUnit, type ApiConfig, type ApiConfigContracts, type ApiConfigMain, type ApiConfigPathRule, type ApiConfigRange, ApiCore, type ApiErrorBody, type ApiFeatures, type ApiHost, type ApiKeyInfo, type ApiResponse, type ApiStatus, type ApiVaultPosition, type ApproveMarketParams, AuthApi, type AuthMode, AuthRequiredError, type AutoVested, BASIS_METADATA_KEY, BPS, BUY_BLOCK_REASONS, BaseModule, BasisAPI, BasisApiError, BasisClient, type BasisClientOptions, BasisContractError, BasisError, BasisRpcError, type BatchCreateVestingResult, type BetInputQuote, type BetQuote, type BetRoute, type BondPayout, type BookPrice, type BugCategory, type BugReport, type BugReportInput, type BugReportList, type BugReportSubmission, type BugReportsQuery, type BugSeverity, type BugStatus, type BurnResult, type BuyAndStakeResult, type BuyBlock, type BuyBlockReason, type BuyCheck, type BuyOffer, type BuyOptions, type BuyOrderAmountsOut, type BuyOrderCost, type BuyOrderOptions, type BuyOrderResult, type BuyOrdersOptions, type BuyOrdersResult, type BuyResult, CHAINS, CLAIMABLE_SECTIONS, CLAIM_PERIOD_SECONDS, type CallOptions, type CancelAgainstOfferResult, type CancelBuyOfferResult, type CancelOrderResult, type CandleInterval, type ChainConfig, type ChainKey, type ChangeBeneficiaryOptions, type ChangeBeneficiaryResult, type CheckBuyOptions, type CheckCapsOptions, type ClaimLeverageLiquidationResult, type ClaimRewardsResult, type ClaimVestingResult, type ClaimableSection, type Claimables, type ClaimablesFailure, type CommentRow, ContentApi, type ContentPageOptions, type ContractsJson, type ContractsJsonMain, type CookieMode, type CoreLoan, type CreateCall, type CreateFeedCommentResponse, type CreateFeedPostParams, type CreateFeedPostResponse, type CreateMarketParams, type CreateMarketResult, type CreateMarketWithMetadataResult, type CreatePrivateMarketParams, type CreatePublicMarketParams, type CreateTokenParams, type CreateTokenResult, type CreateTokenWithMetadataParams, type CreateTokenWithMetadataResult, type CreateVestingResult, CreditApi, type CrossRoute, type Cursor, type CursorPage, type CursorPageLike, DEFAULT_API_AI_TIMEOUT_MS, DEFAULT_API_TIMEOUT_MS, DEFAULT_API_UPLOAD_TIMEOUT_MS, DEFAULT_CHAIN, DEFAULT_RECEIPT_TIMEOUT_MS, DEFAULT_RPC_TIMEOUT_MS, DEFAULT_SLIPPAGE_BPS, DEFAULT_SYNC_OPTIONS, DEV_SESSION_COOKIE_NAME, type DailyCapCountCategory, type DailyCapEntry, type DailyCapPointCategory, type DecodedKey, type DeleteCommentResult, type DeliveryResult, type DevShareResult, type DisableFreezeResult, DiscoveryApi, type DisputeInfo, type DraftJob, type DraftJobResponse, type DraftJobStart, type DraftJobStatus, type DraftKind, type DraftMarketAnswersParams, type DraftMarketDescriptionParams, type DraftMarketHeadlineParams, type DraftMarketParams, type DraftParamsByKind, type DraftResultByKind, type E18, EMPTY_ADDRESS_BOOK, ERC20Abi, ERROR_MAP, EXPIRED_CLAIM_SCAN_BLOCKS, type EarnBackInfo, EcosystemTokenAbi, type EditFeedCommentResponse, type EditFeedPostParams, type EditFeedPostResponse, type EnsureApiKeyOptions, type ErrorWithAvatarUrl, type ErrorWithMarketApproval, type EventArgs, type ExpiredClaim, type ExpiredClaimLookup, type ExtendLeverageResult, type ExtendVestingResult, FEATURES, FactoryAbi, FactoryModule, FactoryTokenAbi, type FeeCooldowns, type FeedComment, type FeedDeleteResponse, type FeedFilterSection, type FeedPage, type FeedPageParams, type FeedPagination, type FeedParams, type FeedPeriod, type FeedPost, type FeedPostSection, type FeedPostThread, type FeedReportResponse, type FeedSection, type FeedSort, type FeedVoteResponse, type FeedVotes, type FeedVotesParams, type FinalizeResult, type FindSetMatchOptions, type FlushResult, type GetAgainstOffersOptions, type GetBuyOffersOptions, type GetClaimablesOptions, type GetExpiredClaimOptions, type GetMarketOrdersOptions, type GetUserLoansOptions, type GetVaultPositionsOptions, type GetVestingsOfOptions, type HolderRewardClaimable, type HopCapCheck, type HopCaps, type HopCapsLeft, HopExecutorAbi, HopExecutorModule, type HopInfo, type HopRoute, type HostKind, type HostMarketData, type HostOptions, type HostRef, type HubClaimLiquidationResult, type HubEcosystem, type HubExtendResult, type HubIncreaseQuote, type HubIncreaseResult, type HubLoanDetails, type HubPartialSellOptions, type HubPartialSellQuote, type HubPartialSellResult, type HubRepayOptions, type HubRepayPreview, type HubRepayResult, type HubRepayWithOptions, type HubRepayWithQuote, type HubRepayWithResult, IMAGE_MAX_BYTES, type ImagePurpose, type IndexedTx, type IndexedTxStatus, KEEP_IF_ZERO_KEYS, KEY_EARLY, KEY_INVALID, KEY_UNRESOLVED, type Leaderboard, type LeaderboardEntry, type LeaderboardParams, LeverageAbi, type LeverageBlock, type LeverageBuyResult, type LeverageEndResult, type LeverageExtensionQuote, type LeverageOptions, type LeveragePartialSellQuote, type LeverageQuote, type LeverageRepayPreview, type LeverageRepayWithQuote, LeverageSimulatorModule, type LiquidationBlock, type LiquidationClaimStatus, type LiquidationClaimable, LiquidationModule, LiquidatorAbi, type ListOrderResult, type ListRoutesOptions, type LiveOutcome, type Loan, type LoanClaim, type LoanEvent, type LoanEventAction, type LoanEventDetails, type LoanEventsParams, type LoanExitQuote, type LoanExitQuoteData, type LoanExitQuoteParams, type LoanExtensionQuote, LoanHubAbi, type LoanQuote, type LoanResult, type LoanSource, type LoanStatus, type LoanTerms, LoansModule, type LoansParams, type LogoutResult, MARKET_APPROVAL_DOMAIN, MARKET_APPROVAL_TYPES, MAX_MATCH_PIECES, MAX_SET_OUTCOMES, MAX_SWEEP_ORDERS, MAX_SYNC_MS, MAX_TIMEOUT_MS, MAX_UINT256, METADATA_MAX_LENGTH, type MainEntry, type MainFilterParams, type MainInfo, MainLensAbi, MainLensModule, type MainRef, MainTokenAbi, type MainsInclude, type MainsList, type MainsListMarket, type MainsListRow, MainsModule, type MainsParams, type ManageVoterResult, type MarketAnswersResult, type MarketApproval, type MarketApprovalGranted, type MarketApprovalRejected, type MarketApprovalResponse, type MarketApprovalSigned, type MarketBuyOptions, type MarketContext, type MarketData, type MarketDescriptionResult, type MarketDetail, type MarketDisableFreezeResult, type MarketDraftRefused, type MarketDraftResult, type MarketEvent, type MarketEventAction, type MarketEventsPage, type MarketEventsParams, type MarketFinal, type MarketHeadlineResult, type MarketHolders, type MarketHoldersParams, type MarketHostFilter, type MarketLive, type MarketMetadataOptions, type MarketMetadataResult, type MarketOdds, type MarketOddsInterval, type MarketOddsParams, type MarketOrder, type MarketOrderBook, type MarketOrdersParams, type MarketOutcomeDetail, type MarketOutcomeOdds, MarketReaderModule, type MarketResolution, type MarketResolutionKind, type MarketResolutionStatus, MarketResolverAbi, MarketResolverModule, type MarketShape, type MarketSizes, type MarketSort, type MarketStatus, type MarketSummary, type MarketTimes, type MarketTimesInfo, type MarketTrade, type MarketTradesParams, type MarketType, type MarketUploadError, type MarketWhitelistResult, MarketsApi, MarketsBase, type MarketsPage, type MarketsParams, type MatchSetOptions, type MatchSetResult, type MetadataPayload, type MetadataResult, type MinBetInput, type MintSetOptions, type MintSetQuote, type MintSetResult, MultiUpDownAbi, type MyDailyCaps, type MyProfile, type MyReferrals, type MySocial, type MyXAccount, NO_REASON_HINTS, type NewApiKey, NotDeployedError, type NumberedPageLike, OPTIONAL_ADDRESS_KEYS, OUTCOME_EARLY, OUTCOME_INVALID, OUTCOME_UNRESOLVED, type OffsetPageLike, type OnboardingInfo, type OnboardingSaved, type OnboardingState, type OnboardingStatus, type OnchainReferral, type OnchainReferrals, type OpenLeverage, OracleNotReadyError, type Order, OrderBookModule, type OrderFill, type OrderStatus, type OrdersPage, type OrdersParams, Outcome, type OutcomeInfo, type OutcomeState, PANIC_NAMES, type PageParams, type Pagination, type PanelVoter, PaperAssetAbi, type PaperClaimResult, PaperModule, type PartialLoanSellAmounts, type PartialSellExit, type PartialSellLeverageResult, type PayoutQuote, type PendingSync, type PlaceBuyOfferResult, type PlatformStats, type PnlPeriod, type PotentialPayout, type PotentialPayoutOptions, PredictionMarketsModule, type PriceRow, type PricesList, type PrivateBuyersResult, type PrivateFinalizeResult, PrivateMarketsModule, type PrivateMinSeedOptions, type PrivateVoteResult, type ProfileAction, type ProfileAgent, type ProfileReferralCounts, type ProfileReferrals, type ProfileSocial, type ProjectUpdatePayload, type ProjectUpdateResult, type PublicPersonRef, type PublicProfile, type Query, type QueryValue, type QueueChain, type QueuedTxAction, type QueuedTxMeta, type QuoteBetInputParams, type QuoteBetParams, type QuoteCall, type QuoteMintSetOptions, type QuoteRepayLeverageWithOptions, type QuoteRepayLoanWithOptions, type QuoteReturnSetOptions, type QuoteSwapOptions, REPAY_LEVERAGE_WITH_BUFFER_BPS, RESULT_ANY_TIME, ROBINHOOD_ADDRESSES, ROBINHOOD_PAPER_ADDRESSES, RPC_RETRY_COUNT, RPC_RETRY_DELAY_MS, type RankingKeyKind, type RankingResult, type RateLimitInfo, type RawAmount, type RedeemOptions, type RedeemPlan, type RedeemPlanParams, type RedeemResult, type Redeemable, type RedeemableRef, type RedemptionQuote, RedemptionReaderAbi, type ReferralAssetAmount, type ReferralRedirect, ReferralsAbi, ReferralsModule, type RegisterAgentParams, type RemovableSocial, type RemoveWhitelistResult, type RenounceVestingResult, type RepayExtendReborrowResult, type RepayLeverageOptions, type RepayLeverageResult, type RepayLeverageWithOptions, type RepayLeverageWithResult, type RepayOutcome, type RepaySizing, type RepayVestingLoanResult, type RepriceChange, type RepriceOrdersResult, type RepricePassedReason, type RequestKind, type RequestOptions, type ResolverConstants, type ResolverStatus, type ResolverTxResult, type RetryMarketMetadataOptions, type RetryTokenMetadataParams, type ReturnSetOptions, type ReturnSetQuote, type ReturnSetResult, type RevertContext, type RevertKind, type RewardsInfo, type RpcErrorKind, type RunDraftJobOptions, SESSION_COOKIE_NAME, SHARED_CREATE_MARKET_KEY_MAP, SYNC_ROUTE, SYNC_SOURCE, type SdkAbiName, type SellOptions, type SessionInfo, type SessionStatus, type SessionSummary, type SessionUpdate, type SetBlock, type SetCreatorFeeResult, type SetMatchPlan, type SetReferrerResult, type SetRewardsFeeResult, type SetWhitelistedWalletResult, Side, type SideInput, type SignedAgentSyncBody, type SignedAgentSyncParams, SignerUnavailableError, type SiweVerifyResult, type SkippedMarket, type SkippedOrder, type SkippedToken, type SlicedSell, type SlippageKind, SocialApi, type SocialLink, type StatsByMainRow, type StatsFeeFlow, type StatsFees, type StatsFeesGroupBy, type StatsFeesParams, type StatsFeesRow, type StatsHeldPool, type StatsHeldValue, type StatsLeaderboard, type StatsLeaderboardMetric, type StatsLeaderboardParams, type StatsLeaderboardRow, type StatsMains, type StatsMainsRow, type StatsPeriod, type StatsVolumeByPairAsset, type StatsWindow, SwapAbi, type SwapCrossOptions, type SwapCrossResult, type SwapEngine, type SwapKind, type SwapOutsideHop, type SwapQuote, type SwapTax, type SwapTrade, SyncApi, type SyncAuth, SyncEngine, type SyncEvent, type SyncOptions, type SyncResult, type SyncTransactionResponse, type TakeLoanResult, type TallyInfo, TaxesAbi, TaxesModule, type TimeBound, Timeframe, type TokenAmountInput, type TokenCandle, type TokenCandles, type TokenCandlesQuery, type TokenComment, type TokenCommentsQuery, type TokenDetail, type TokenEvent, type TokenEventName, type TokenEvents, type TokenEventsQuery, type TokenFee, type TokenFeeTotal, type TokenFees, type TokenFeesQuery, type TokenFillsQuery, type TokenHistory, type TokenHistoryInterval, type TokenHistoryPoint, type TokenHistoryQuery, type TokenHolder, type TokenHolders, type TokenHoldersQuery, type TokenKind, type TokenMetadataFields, type TokenMetadataResult, type TokenOrderFill, type TokenPredictionStatus, type TokenPriceRow, type TokenPricesList, type TokenReward, type TokenRewardKind, type TokenRewardTotal, type TokenRewards, type TokenRewardsQuery, type TokenSort, type TokenState, type TokenSummary, type TokenTaxInfo, type TokenTrade, type TokenTradeType, type TokenTradesQuery, type TokenUploadError, type TokenWhitelistEntry, type TokenWhitelistQuery, type TokenWhitelistStatus, TokensApi, type TokensQuery, type TradeLegRole, type TradeOptions, type TradeResult, type TradesQuery, TradingModule, TrancheMarketAbi, TrancheMarketPrivateAbi, TrancheReaderAbi, type TransferCreatorRoleResult, type TwitterAuthUrl, type TwitterChallenge, type TwitterLinkResult, TxNotConfirmedError, TxReplacedError, type TxReplacementReason, type TxResult, UNKNOWN_TX_MAX_AGE_MS, type UnlinkSocialResult, type UnlinkablePlatform, type UnstakeOptions, type UpDownActiveBet, UpDownApi, UpDownAsset, type UpDownAssetInfo, type UpDownAssetParam, type UpDownAssetRef, type UpDownAssetRow, type UpDownAssets, type UpDownBetErrorInfo, type UpDownBetOptions, type UpDownBetQuote, type UpDownBetResult, type UpDownBettor, type UpDownCarry, type UpDownClaimOptions, type UpDownClaimRef, type UpDownClaimResult, type UpDownClaimable, type UpDownClaimableBet, type UpDownClaimables, type UpDownHistoryRow, type UpDownLobby, type UpDownLobbyAsset, type UpDownLobbyOptions, type UpDownLobbyTimeframe, type UpDownMinBetInput, type UpDownMinBetOptions, UpDownModule, type UpDownNetBySettle, type UpDownNextRound, type UpDownOutcomeStr, type UpDownPageParams, type UpDownPaid, type UpDownPayoutBySettle, type UpDownPosition, type UpDownQuoteOptions, type UpDownRecord, type UpDownRound, type UpDownRoundBets, type UpDownRoundClaims, type UpDownRoundDetail, type UpDownRoundEndResult, type UpDownRoundRow, type UpDownRoundStatus, type UpDownRoundsList, type UpDownRoundsParams, type UpDownSideBets, type UpDownSideStr, type UpDownStakeByAsset, type UpDownStats, type UpDownStatsParams, type UpDownStatsRow, type UpDownTf, type UpDownTfSlug, type UpDownTimeframeInfo, type UpDownUnclaimed, type UpDownUserBet, type UpdateProfilePayload, type UpdateProfileResult, type UsdE18, type UsdSource, type UsdSourceName, type UserHubLoan, ValidationError, VaultAbi, type VaultAddToLoanQuote, type VaultAddToLoanResult, type VaultBorrowQuote, type VaultBorrowResult, type VaultClaimResult, type VaultClaimable, type VaultCompoundResult, type VaultEvent, type VaultEventAction, type VaultEventsParams, type VaultExtendResult, type VaultExtensionQuote, type VaultHistory, type VaultHistoryBucket, type VaultHistoryInterval, type VaultHistoryParams, type VaultLastLiquidation, type VaultLoan, type VaultLoanOwner, type VaultLoanOwnerOptions, VaultModule, type VaultOptions, type VaultPosition, type VaultPositions, type VaultRepayResult, type VaultStakeResult, type VaultSummary, type VaultTotals, type VaultUnstakeResult, type VaultUserOptions, type VerifiedTweet, type VerifyMarketApprovalParams, type VerifyResult, type VerifyTweetResponse, VestingAbi, type VestingClaimable, type VestingDetails, type VestingEcosystem, type VestingEvent, type VestingEventAction, type VestingEventRole, type VestingEventsParams, type VestingLoan, type VestingLoanQuote, type VestingLoanResult, VestingModule, type VestingReborrowQuote, type VestingRole, VestingTimeUnit, type VestingTimeUnitInput, type VestingTimeUnitValue, type VoterKey, type VoterPanel, type WalletActivityParams, WalletApi, type WalletCostBasisToken, type WalletEarningRow, type WalletEarnings, type WalletFeeRow, type WalletFeedParams, type WalletFees, type WalletFeesParams, type WalletFollow, type WalletFollows, type WalletHolding, type WalletLegRole, type WalletLegRoleFilter, type WalletLoanLine, type WalletMarket, type WalletMarketsPage, type WalletMarketsParams, type WalletPageParams, type WalletPairBalance, type WalletPnl, type WalletPnlParams, type WalletPnlPart, type WalletPnlPosition, type WalletPortfolio, type WalletPredictionLine, type WalletProjectMarket, type WalletProjectToken, type WalletProjects, type WalletProjectsPagination, type WalletReferrals, type WalletReferralsParams, WalletRequiredError, type WalletRoles, type WalletSummary, type WalletTransaction, type WalletTransactionType, type WalletTransactionsParams, type WalletUpDownStake, type WalletUsdTotal, type WalletVaultLine, type WalletVesting, type WalletVestingLine, type WalletWindowParams, type WhitelistStatus, type WithSessionCookie, type WriteRequest, ZERO_ADDRESS, addMissingEventWarning, addressBookFromContractsJson, buildAgentMetadataUri, buildAgentSyncMessage, canonicalMarketTimes, checkQueuedTx, checkText, classifyError, contractsFlagMismatch, decodeEvents, decodeRankingKey, decodeRevert, decodeRevertData, deliverAgentSignedSync, deliverAgentSync, deliverSync, detectCookieMode, estimatePartialSell, flushSyncQueueFile, getPartialLoanSellAmounts, isBasisAgentUri, isBasisRegistration, isRevertNamed, isZeroAddress, lookupHint, mainAmount, marketContentHash, maskApiKey, maxWithSlippage, mergeAddressBook, minWithSlippage, missingEventWarning, noReasonHint, normalizeRanking, optUint, pairAmount, parseAgentMetadataUri, parseAmount, quotePartialSell, rankingKey, readCoreLoan, readSyncQueueFile, resolveChain, resolveSyncOptions, robinhood, rpcErrorKind, sizeRepayWith, sniffImage, toAddress, toAmount, toBool, toUint, validateRanking, validateSlippageBps, validateTieMask, verifyMarketApproval, winner };
+export { ADDRESS_KEYS, AGENT_SYNC_ROUTE, AGENT_SYNC_TITLE, type ActionCheck, type ActivityFilterType, type ActivityRow, type ActivityRowType, type AddToRewardsResult, type AddTokensToVestingResult, type AddressBook, type AdvanceRoundOptions, type AdvanceRoundResult, type AgainstFillLeg, type AgainstOffer, type AgainstOfferQuote, type Agent, type AgentApplied, type AgentConfig, AgentIdentityModule, type AgentList, type AgentLookup, type AgentManifest, AgentOnboardingError, type AgentRegisterOptions, type AgentRegisterResult, type AgentRegistration, type AgentRegistrationRef, type AgentService, type AgentSyncMessageParams, type AgentSyncPayload, AggregatorV3Abi, type AiPluginManifest, type AmmLeg, type Amount, type AmountUnit, type ApiConfig, type ApiConfigContracts, type ApiConfigMain, type ApiConfigPathRule, type ApiConfigRange, ApiCore, type ApiErrorBody, type ApiFeatures, type ApiHost, type ApiKeyInfo, type ApiResponse, type ApiStatus, type ApiVaultPosition, type ApproveMarketParams, AuthApi, type AuthMode, AuthRequiredError, type AutoVested, BASIS_METADATA_KEY, BPS, BUY_BLOCK_REASONS, BaseModule, BasisAPI, BasisApiError, BasisClient, type BasisClientOptions, BasisContractError, BasisError, BasisRpcError, type BatchCreateVestingResult, type BetInputQuote, type BetQuote, type BetRoute, type BondPayout, type BookBlock, type BookPrice, type BugCategory, type BugReport, type BugReportInput, type BugReportList, type BugReportSubmission, type BugReportsQuery, type BugSeverity, type BugStatus, type BurnResult, type BuyAndStakeResult, type BuyBlock, type BuyBlockReason, type BuyCheck, type BuyOffer, type BuyOptions, type BuyOrderAmountsOut, type BuyOrderCost, type BuyOrderOptions, type BuyOrderResult, type BuyOrdersOptions, type BuyOrdersResult, type BuyResult, CHAINS, CLAIMABLE_SECTIONS, CLAIM_PERIOD_SECONDS, type CallOptions, type CancelAgainstOfferResult, type CancelBuyOfferResult, type CancelOrderResult, type CandleInterval, type ChainConfig, type ChainKey, type ChangeBeneficiaryOptions, type ChangeBeneficiaryResult, type CheckBuyOptions, type CheckCapsOptions, type ClaimLeverageLiquidationResult, type ClaimRewardsResult, type ClaimVestingResult, type ClaimableSection, type Claimables, type ClaimablesFailure, type CommentRow, ContentApi, type ContentPageOptions, type ContractsJson, type ContractsJsonMain, type CookieMode, type CoreLoan, type CreateCall, type CreateFeedCommentResponse, type CreateFeedPostParams, type CreateFeedPostResponse, type CreateMarketParams, type CreateMarketResult, type CreateMarketWithMetadataResult, type CreatePrivateMarketParams, type CreatePublicMarketParams, type CreateTokenParams, type CreateTokenResult, type CreateTokenWithMetadataParams, type CreateTokenWithMetadataResult, type CreateVestingResult, CreditApi, type CrossRoute, type Cursor, type CursorPage, type CursorPageLike, DEFAULT_API_AI_TIMEOUT_MS, DEFAULT_API_TIMEOUT_MS, DEFAULT_API_UPLOAD_TIMEOUT_MS, DEFAULT_CHAIN, DEFAULT_RECEIPT_TIMEOUT_MS, DEFAULT_RPC_TIMEOUT_MS, DEFAULT_SLIPPAGE_BPS, DEFAULT_SYNC_OPTIONS, DEV_SESSION_COOKIE_NAME, type DailyCapCountCategory, type DailyCapEntry, type DailyCapPointCategory, type DecodedKey, type DeleteCommentResult, type DeliveryResult, type DevShareResult, type DisableFreezeResult, DiscoveryApi, type DisputeInfo, type DraftJob, type DraftJobResponse, type DraftJobStart, type DraftJobStatus, type DraftKind, type DraftMarketAnswersParams, type DraftMarketDescriptionParams, type DraftMarketHeadlineParams, type DraftMarketParams, type DraftParamsByKind, type DraftResultByKind, type E18, EMPTY_ADDRESS_BOOK, ERC20Abi, ERROR_MAP, EXPIRED_CLAIM_SCAN_BLOCKS, type EarnBackInfo, EcosystemTokenAbi, type EditFeedCommentResponse, type EditFeedPostParams, type EditFeedPostResponse, type EnsureApiKeyOptions, type ErrorWithAvatarUrl, type ErrorWithMarketApproval, type EventArgs, type ExpiredClaim, type ExpiredClaimLookup, type ExtendLeverageResult, type ExtendVestingResult, FEATURES, FactoryAbi, FactoryModule, FactoryTokenAbi, type FeeCooldowns, type FeedComment, type FeedDeleteResponse, type FeedFilterSection, type FeedPage, type FeedPageParams, type FeedPagination, type FeedParams, type FeedPeriod, type FeedPost, type FeedPostSection, type FeedPostThread, type FeedReportResponse, type FeedSection, type FeedSort, type FeedVoteResponse, type FeedVotes, type FeedVotesParams, type FillAgainstOfferOptions, type FillAgainstOfferQuote, type FillAgainstOfferResult, type FinalizeResult, type FindSetMatchOptions, type FlushResult, type GetAgainstOffersOptions, type GetBuyOffersOptions, type GetClaimablesOptions, type GetExpiredClaimOptions, type GetMarketOrdersOptions, type GetUserLoansOptions, type GetVaultPositionsOptions, type GetVestingsOfOptions, type HolderRewardClaimable, type HopCapCheck, type HopCaps, type HopCapsLeft, HopExecutorAbi, HopExecutorModule, type HopInfo, type HopRoute, type HostKind, type HostMarketData, type HostOptions, type HostRef, type HubClaimLiquidationResult, type HubEcosystem, type HubExtendResult, type HubIncreaseQuote, type HubIncreaseResult, type HubLoanDetails, type HubPartialSellOptions, type HubPartialSellQuote, type HubPartialSellResult, type HubRepayOptions, type HubRepayPreview, type HubRepayResult, type HubRepayWithOptions, type HubRepayWithQuote, type HubRepayWithResult, IMAGE_MAX_BYTES, type ImagePurpose, type IndexedTx, type IndexedTxStatus, KEEP_IF_ZERO_KEYS, KEY_EARLY, KEY_INVALID, KEY_UNRESOLVED, type Leaderboard, type LeaderboardEntry, type LeaderboardParams, LeverageAbi, type LeverageBlock, type LeverageBuyResult, type LeverageEndResult, type LeverageExtensionQuote, type LeverageOptions, type LeveragePartialSellQuote, type LeverageQuote, type LeverageRepayPreview, type LeverageRepayWithQuote, LeverageSimulatorModule, type LiquidationBlock, type LiquidationClaimStatus, type LiquidationClaimable, LiquidationModule, LiquidatorAbi, type ListOrderResult, type ListRoutesOptions, type LiveOutcome, type Loan, type LoanClaim, type LoanEvent, type LoanEventAction, type LoanEventDetails, type LoanEventsParams, type LoanExitQuote, type LoanExitQuoteData, type LoanExitQuoteParams, type LoanExtensionQuote, LoanHubAbi, type LoanQuote, type LoanResult, type LoanSource, type LoanStatus, type LoanTerms, LoansModule, type LoansParams, type LogoutResult, MARKET_APPROVAL_DOMAIN, MARKET_APPROVAL_TYPES, MAX_MATCH_PIECES, MAX_SALE_OFFERS, MAX_SET_OUTCOMES, MAX_SWEEP_ORDERS, MAX_SYNC_MS, MAX_TIMEOUT_MS, MAX_UINT256, METADATA_MAX_LENGTH, type MainEntry, type MainFilterParams, type MainInfo, MainLensAbi, MainLensModule, type MainRef, MainTokenAbi, type MainsInclude, type MainsList, type MainsListMarket, type MainsListRow, MainsModule, type MainsParams, type ManageVoterResult, type MarketAnswersResult, type MarketApproval, type MarketApprovalGranted, type MarketApprovalRejected, type MarketApprovalResponse, type MarketApprovalSigned, type MarketBuyOptions, type MarketContext, type MarketData, type MarketDescriptionResult, type MarketDetail, type MarketDisableFreezeResult, type MarketDraftRefused, type MarketDraftResult, type MarketEvent, type MarketEventAction, type MarketEventsPage, type MarketEventsParams, type MarketFinal, type MarketHeadlineResult, type MarketHolders, type MarketHoldersParams, type MarketHostFilter, type MarketLive, type MarketMetadataOptions, type MarketMetadataResult, type MarketOdds, type MarketOddsInterval, type MarketOddsParams, type MarketOrder, type MarketOrderBook, type MarketOrdersParams, type MarketOutcomeDetail, type MarketOutcomeOdds, MarketReaderModule, type MarketResolution, type MarketResolutionKind, type MarketResolutionStatus, MarketResolverAbi, MarketResolverModule, type MarketShape, type MarketSizes, type MarketSort, type MarketStatus, type MarketSummary, type MarketTimes, type MarketTimesInfo, type MarketTrade, type MarketTradesParams, type MarketType, type MarketUploadError, type MarketWhitelistResult, MarketsApi, MarketsBase, type MarketsPage, type MarketsParams, type MatchSetOptions, type MatchSetResult, type MetadataPayload, type MetadataResult, type MinBetInput, type MintSetOptions, type MintSetQuote, type MintSetResult, MultiUpDownAbi, type MyDailyCaps, type MyProfile, type MyReferrals, type MySocial, type MyXAccount, NO_REASON_HINTS, type NewApiKey, NotDeployedError, type NumberedPageLike, OPTIONAL_ADDRESS_KEYS, OUTCOME_EARLY, OUTCOME_INVALID, OUTCOME_UNRESOLVED, type OfferSale, type OffsetPageLike, type OnboardingInfo, type OnboardingSaved, type OnboardingState, type OnboardingStatus, type OnchainReferral, type OnchainReferrals, type OpenLeverage, OracleNotReadyError, type Order, OrderBookModule, type OrderFill, type OrderStatus, type OrdersPage, type OrdersParams, Outcome, type OutcomeInfo, type OutcomeState, PANIC_NAMES, type PageParams, type Pagination, type PanelVoter, PaperAssetAbi, type PaperClaimResult, PaperModule, type PartialLoanSellAmounts, type PartialSellExit, type PartialSellLeverageResult, type PayoutQuote, type PendingSync, type PlaceAgainstOfferResult, type PlaceBuyOfferResult, type PlatformStats, type PnlPeriod, type PotentialPayout, type PotentialPayoutOptions, PredictionMarketsModule, type PriceRow, type PricesList, type PrivateBuyersResult, type PrivateFinalizeResult, PrivateMarketsModule, type PrivateMinSeedOptions, type PrivateVoteResult, type ProfileAction, type ProfileAgent, type ProfileReferralCounts, type ProfileReferrals, type ProfileSocial, type ProjectUpdatePayload, type ProjectUpdateResult, type PublicPersonRef, type PublicProfile, type Query, type QueryValue, type QueueChain, type QueuedTxAction, type QueuedTxMeta, type QuoteAgainstOfferOptions, type QuoteBetInputParams, type QuoteBetParams, type QuoteCall, type QuoteFillAgainstOfferOptions, type QuoteMintSetOptions, type QuoteRepayLeverageWithOptions, type QuoteRepayLoanWithOptions, type QuoteReturnSetOptions, type QuoteSellIntoBuyOffersOptions, type QuoteSwapOptions, REPAY_LEVERAGE_WITH_BUFFER_BPS, RESULT_ANY_TIME, ROBINHOOD_ADDRESSES, ROBINHOOD_PAPER_ADDRESSES, RPC_RETRY_COUNT, RPC_RETRY_DELAY_MS, type RankingKeyKind, type RankingResult, type RateLimitInfo, type RawAmount, type RedeemOptions, type RedeemPlan, type RedeemPlanParams, type RedeemResult, type Redeemable, type RedeemableRef, type RedemptionQuote, RedemptionReaderAbi, type ReferralAssetAmount, type ReferralRedirect, ReferralsAbi, ReferralsModule, type RegisterAgentParams, type RemovableSocial, type RemoveWhitelistResult, type RenounceVestingResult, type RepayExtendReborrowResult, type RepayLeverageOptions, type RepayLeverageResult, type RepayLeverageWithOptions, type RepayLeverageWithResult, type RepayOutcome, type RepaySizing, type RepayVestingLoanResult, type RepriceChange, type RepriceOrdersResult, type RepricePassedReason, type RequestKind, type RequestOptions, type ResolverConstants, type ResolverStatus, type ResolverTxResult, type RetryMarketMetadataOptions, type RetryTokenMetadataParams, type ReturnSetOptions, type ReturnSetQuote, type ReturnSetResult, type RevertContext, type RevertKind, type RewardsInfo, type RpcErrorKind, type RunDraftJobOptions, SESSION_COOKIE_NAME, SHARED_CREATE_MARKET_KEY_MAP, SYNC_ROUTE, SYNC_SOURCE, type SdkAbiName, type SellIntoBuyOffersOptions, type SellIntoBuyOffersQuote, type SellIntoBuyOffersResult, type SellOptions, type SessionInfo, type SessionStatus, type SessionSummary, type SessionUpdate, type SetBlock, type SetCreatorFeeResult, type SetMatchPlan, type SetReferrerResult, type SetRewardsFeeResult, type SetWhitelistedWalletResult, Side, type SideInput, type SignedAgentSyncBody, type SignedAgentSyncParams, SignerUnavailableError, type SiweVerifyResult, type SkippedMarket, type SkippedOrder, type SkippedToken, type SlicedSell, type SlippageKind, SocialApi, type SocialLink, type StatsByMainRow, type StatsFeeFlow, type StatsFees, type StatsFeesGroupBy, type StatsFeesParams, type StatsFeesRow, type StatsHeldPool, type StatsHeldValue, type StatsLeaderboard, type StatsLeaderboardMetric, type StatsLeaderboardParams, type StatsLeaderboardRow, type StatsMains, type StatsMainsRow, type StatsPeriod, type StatsVolumeByPairAsset, type StatsWindow, SwapAbi, type SwapCrossOptions, type SwapCrossResult, type SwapEngine, type SwapKind, type SwapOutsideHop, type SwapQuote, type SwapTax, type SwapTrade, SyncApi, type SyncAuth, SyncEngine, type SyncEvent, type SyncOptions, type SyncResult, type SyncTransactionResponse, type TakeLoanResult, type TallyInfo, TaxesAbi, TaxesModule, type TimeBound, Timeframe, type TokenAmountInput, type TokenCandle, type TokenCandles, type TokenCandlesQuery, type TokenComment, type TokenCommentsQuery, type TokenDetail, type TokenEvent, type TokenEventName, type TokenEvents, type TokenEventsQuery, type TokenFee, type TokenFeeTotal, type TokenFees, type TokenFeesQuery, type TokenFillsQuery, type TokenHistory, type TokenHistoryInterval, type TokenHistoryPoint, type TokenHistoryQuery, type TokenHolder, type TokenHolders, type TokenHoldersQuery, type TokenKind, type TokenMetadataFields, type TokenMetadataResult, type TokenOrderFill, type TokenPredictionStatus, type TokenPriceRow, type TokenPricesList, type TokenReward, type TokenRewardKind, type TokenRewardTotal, type TokenRewards, type TokenRewardsQuery, type TokenSort, type TokenState, type TokenSummary, type TokenTaxInfo, type TokenTrade, type TokenTradeType, type TokenTradesQuery, type TokenUploadError, type TokenWhitelistEntry, type TokenWhitelistQuery, type TokenWhitelistStatus, TokensApi, type TokensQuery, type TradeLegRole, type TradeOptions, type TradeResult, type TradesQuery, TradingModule, TrancheMarketAbi, TrancheMarketPrivateAbi, TrancheReaderAbi, type TransferCreatorRoleResult, type TwitterAuthUrl, type TwitterChallenge, type TwitterLinkResult, TxNotConfirmedError, TxReplacedError, type TxReplacementReason, type TxResult, UNKNOWN_TX_MAX_AGE_MS, type UnlinkSocialResult, type UnlinkablePlatform, type UnstakeOptions, type UpDownActiveBet, UpDownApi, UpDownAsset, type UpDownAssetInfo, type UpDownAssetParam, type UpDownAssetRef, type UpDownAssetRow, type UpDownAssets, type UpDownBetErrorInfo, type UpDownBetOptions, type UpDownBetQuote, type UpDownBetResult, type UpDownBettor, type UpDownCarry, type UpDownClaimOptions, type UpDownClaimRef, type UpDownClaimResult, type UpDownClaimable, type UpDownClaimableBet, type UpDownClaimables, type UpDownHistoryRow, type UpDownLobby, type UpDownLobbyAsset, type UpDownLobbyOptions, type UpDownLobbyTimeframe, type UpDownMinBetInput, type UpDownMinBetOptions, UpDownModule, type UpDownNetBySettle, type UpDownNextRound, type UpDownOutcomeStr, type UpDownPageParams, type UpDownPaid, type UpDownPayoutBySettle, type UpDownPosition, type UpDownQuoteOptions, type UpDownRecord, type UpDownRound, type UpDownRoundBets, type UpDownRoundClaims, type UpDownRoundDetail, type UpDownRoundEndResult, type UpDownRoundRow, type UpDownRoundStatus, type UpDownRoundsList, type UpDownRoundsParams, type UpDownSideBets, type UpDownSideStr, type UpDownStakeByAsset, type UpDownStats, type UpDownStatsParams, type UpDownStatsRow, type UpDownTf, type UpDownTfSlug, type UpDownTimeframeInfo, type UpDownUnclaimed, type UpDownUserBet, type UpdateProfilePayload, type UpdateProfileResult, type UsdE18, type UsdSource, type UsdSourceName, type UserHubLoan, ValidationError, VaultAbi, type VaultAddToLoanQuote, type VaultAddToLoanResult, type VaultBorrowQuote, type VaultBorrowResult, type VaultClaimResult, type VaultClaimable, type VaultCompoundResult, type VaultEvent, type VaultEventAction, type VaultEventsParams, type VaultExtendResult, type VaultExtensionQuote, type VaultHistory, type VaultHistoryBucket, type VaultHistoryInterval, type VaultHistoryParams, type VaultLastLiquidation, type VaultLoan, type VaultLoanOwner, type VaultLoanOwnerOptions, VaultModule, type VaultOptions, type VaultPosition, type VaultPositions, type VaultRepayResult, type VaultStakeResult, type VaultSummary, type VaultTotals, type VaultUnstakeResult, type VaultUserOptions, type VerifiedTweet, type VerifyMarketApprovalParams, type VerifyResult, type VerifyTweetResponse, VestingAbi, type VestingClaimable, type VestingDetails, type VestingEcosystem, type VestingEvent, type VestingEventAction, type VestingEventRole, type VestingEventsParams, type VestingLoan, type VestingLoanQuote, type VestingLoanResult, VestingModule, type VestingReborrowQuote, type VestingRole, VestingTimeUnit, type VestingTimeUnitInput, type VestingTimeUnitValue, type VoterKey, type VoterPanel, type WalletActivityParams, WalletApi, type WalletCostBasisToken, type WalletEarningRow, type WalletEarnings, type WalletFeeRow, type WalletFeedParams, type WalletFees, type WalletFeesParams, type WalletFollow, type WalletFollows, type WalletHolding, type WalletLegRole, type WalletLegRoleFilter, type WalletLoanLine, type WalletMarket, type WalletMarketsPage, type WalletMarketsParams, type WalletPageParams, type WalletPairBalance, type WalletPnl, type WalletPnlParams, type WalletPnlPart, type WalletPnlPosition, type WalletPortfolio, type WalletPredictionLine, type WalletProjectMarket, type WalletProjectToken, type WalletProjects, type WalletProjectsPagination, type WalletReferrals, type WalletReferralsParams, WalletRequiredError, type WalletRoles, type WalletSummary, type WalletTransaction, type WalletTransactionType, type WalletTransactionsParams, type WalletUpDownStake, type WalletUsdTotal, type WalletVaultLine, type WalletVesting, type WalletVestingLine, type WalletWindowParams, type WhitelistStatus, type WithSessionCookie, type WriteRequest, ZERO_ADDRESS, addMissingEventWarning, addressBookFromContractsJson, buildAgentMetadataUri, buildAgentSyncMessage, canonicalMarketTimes, checkQueuedTx, checkText, classifyError, contractsFlagMismatch, decodeEvents, decodeRankingKey, decodeRevert, decodeRevertData, deliverAgentSignedSync, deliverAgentSync, deliverSync, detectCookieMode, estimatePartialSell, flushSyncQueueFile, getPartialLoanSellAmounts, isBasisAgentUri, isBasisRegistration, isRevertNamed, isZeroAddress, lookupHint, mainAmount, marketContentHash, maskApiKey, maxWithSlippage, mergeAddressBook, minWithSlippage, missingEventWarning, noReasonHint, normalizeRanking, optUint, pairAmount, parseAgentMetadataUri, parseAmount, quotePartialSell, rankMains, rankingKey, readCoreLoan, readSyncQueueFile, resolveChain, resolveSyncOptions, robinhood, rpcErrorKind, sizeRepayWith, sniffImage, toAddress, toAmount, toBool, toUint, validateRanking, validateSlippageBps, validateTieMask, verifyMarketApproval, winner };

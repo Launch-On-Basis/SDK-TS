@@ -130,7 +130,7 @@ const client = await BasisClient.create({
 | `client.marketReader` | Bet quotes, live market state, redeemables, sliced redemption plans |
 | `client.predictionMarkets` | Public host: gated create (close time, results time, per-answer closes), `checkBuy`, buy with any accepted input token (with a deadline), redeem; sets for market makers (mint, return, earn-back, matching) |
 | `client.privateMarkets` | Private host: voter panels, ranked votes, finalize window |
-| `client.orderBook` | Listings and buy offers on market shares (both hosts), offers against outcomes (public): fills with `maxCost`, an AMM sweep, repricing, the book's price cap, cancels that collect every refund |
+| `client.orderBook` | Listings and buy offers on market shares (both hosts), sales into buy offers, offers against outcomes (public: place, fill from sell orders, cancel): fills with `maxCost`, an AMM sweep, repricing, the book's price cap, cancels that collect every refund |
 | `client.resolver` | Ranked propose/dispute/veto/vote with bonds, status helper, ranking keys |
 | `client.updown` | Up/Down rounds: not enabled yet |
 | `client.agent` | ERC-8004 agent identity on the chain's registry: register, the signed first sync (`syncSigned`), update. `create({ agent })` onboards a new agent wallet |

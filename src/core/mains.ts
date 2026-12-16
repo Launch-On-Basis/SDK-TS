@@ -66,7 +66,11 @@ export class MainsModule extends BaseModule {
     return book.mains.find((m) => m.key === book.defaultMain);
   }
 
-  /** Every main (paused ones included; mains are never removed from the list). */
+  /**
+   * Every main (paused ones included; mains are never removed from the list), the live ones first: active mains the
+   * address book lists, then other active mains, then paused ones (the book's first). A lookup by symbol over this
+   * list (`find`) so lands on the live main when a paused one shares its symbol (a main replaced by a new deployment).
+   */
   async list(): Promise<MainInfo[]> {
     if (isZeroAddress(this.client.addresses.swap)) return [];
     if (!this.listCache) {
@@ -76,7 +80,7 @@ export class MainsModule extends BaseModule {
           Array.from({ length: Number(count) }, (_, i) =>
             this.publicClient.readContract({ address: this.swap, abi: SwapAbi, functionName: 'pairList', args: [BigInt(i)] })),
         );
-        return Promise.all(addrs.map((a) => this.get(a)));
+        return rankMains(await Promise.all(addrs.map((a) => this.get(a))));
       })();
       this.listCache.catch(() => { this.listCache = null; });
     }
@@ -230,6 +234,15 @@ export class MainsModule extends BaseModule {
       isDefault: !!def && def.main.toLowerCase() === main.toLowerCase(),
     };
   }
+}
+
+/**
+ * The mains in lookup order (a stable sort): active before paused (`active`: the pair is on), and within each the ones
+ * the address book lists (`key` set) before the others. PY: `_rank_mains`.
+ */
+export function rankMains(mains: readonly MainInfo[]): MainInfo[] {
+  const rank = (m: MainInfo) => (m.active ? 0 : 2) + (m.key !== null ? 0 : 1);
+  return [...mains].sort((a, b) => rank(a) - rank(b));
 }
 
 /** A main lookup that failed because the address is not a BASIS token (a revert, or no data), not the RPC. */

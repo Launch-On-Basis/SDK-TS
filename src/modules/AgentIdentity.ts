@@ -6,7 +6,7 @@ import { BasisError, TxNotConfirmedError, ValidationError, WalletRequiredError }
 import { decodeEvents } from '../core/events';
 import { PIN_POLL_MS, PIN_WAIT_MS, retryPinnedAt } from '../core/pinned';
 import { SignerUnavailableError, type AgentSyncPayload, type PendingSync, type SignedAgentSyncBody, type SyncResult } from '../core/sync';
-import { checkText, toAddress, toUint } from '../core/units';
+import { checkText, toAddress, toBool, toUint } from '../core/units';
 import { checkKeys, isPlainOptions, optionKeys, optsOf } from '../core/opts';
 import { BasisApiError } from '../api/core';
 import type { Agent, AgentApplied, AgentList, AgentLookup, AgentRegistration } from '../api/content';
@@ -46,6 +46,16 @@ export interface AgentConfig {
   services?: AgentService[];
 }
 const AGENT_CONFIG_KEYS = optionKeys<AgentConfig>({ name: true, description: true, image: true, capabilities: true, services: true });
+
+/** `agent.register` options. */
+export interface AgentRegisterOptions {
+  /**
+   * Mint an identity although the signer already holds one (an identity of another protocol, for example). A real
+   * boolean, default false: a wallet with an identity is refused ('agentHasIdentity').
+   */
+  newIdentity?: boolean | null;
+}
+const REGISTER_KEYS = optionKeys<AgentRegisterOptions>({ newIdentity: true });
 
 /**
  * Outcome of `agent.register` / `agent.registerAndSync` / `agent.update`. Nothing is thrown once the tx is confirmed.
@@ -780,13 +790,24 @@ export class AgentIdentityModule extends BaseModule {
    * errors from those checks. A receipt that cannot be read after sending throws `TxNotConfirmedError` whose `note`
    * says to call `registerAndSync(config, txHash)` once the tx is mined (the agentId, and so `POST /api/agents`, comes
    * from the receipt); calling `register` again would mint a second identity.
+   * A wallet that already holds an ERC-8004 identity is refused before the tx (ValidationError `agentHasIdentity`,
+   * nothing sent): `registerAndSync(config)` returns or records the BASIS one, and `opts.newIdentity: true` mints another
+   * on purpose (for a wallet whose identity belongs to another protocol).
    */
-  async register(config?: AgentConfig): Promise<AgentRegisterResult> {
+  async register(config?: AgentConfig, opts: AgentRegisterOptions | null = {}): Promise<AgentRegisterResult> {
+    const o = optsOf(opts, REGISTER_KEYS);
+    const newIdentity = toBool(o.newIdentity ?? undefined, 'newIdentity', false);
     const wallet = this.account;
     const fields = this.agentFields(config);
     const uri = buildAgentMetadataUri(this.client.apiDomain, config);
     const registry = this.registryAddress;
     await this.preTxChecks('agent.register');
+    if (!newIdentity && await this.hasIdentity(wallet)) {
+      throw new ValidationError('agentHasIdentity',
+        `agent.register: ${wallet} already holds an ERC-8004 identity, and registering again would mint a second one. Nothing was sent. `
+        + 'registerAndSync(config) returns its BASIS agent (or records one the API lacks: pass its txHash); '
+        + 'register(config, { newIdentity: true }) mints another on purpose.');
+    }
 
     let tx: TxResult;
     try {
@@ -987,14 +1008,14 @@ export class AgentIdentityModule extends BaseModule {
       if (!txHash) {
         throw new ValidationError('agentNotControlled',
           `the API has agent ${id} for ${wallet}, but this wallet is neither its owner nor its agent wallet on the registry any more. `
-          + 'Nothing was sent. register(config) mints a new identity for it; registerAndSync(config, txHash) records one you minted.');
+          + 'Nothing was sent. register(config, { newIdentity: true }) mints a new identity for it; registerAndSync(config, txHash) records one you minted.');
       }
     }
     if (!txHash) {
       const seen = await this._refuseIfRegistrationPending('agent.registerAndSync', wallet);
       if (seen.minedHash) return this.recordFromTx(config, wallet, seen.minedHash);
       const owns = await this.identityOnceMined('agent.registerAndSync', wallet, seen.count, seen.gapClosed);
-      if (!owns) return this.register(config);
+      if (!owns) return this.register(config, { newIdentity: true });
       if (seen.gapClosed) {
         throw new ValidationError('agentTxPending',
           `agent.registerAndSync: ${wallet} had a transaction pending a moment ago (nonce ${seen.count - 1}) that is mined now, and the wallet holds `
@@ -1005,7 +1026,7 @@ export class AgentIdentityModule extends BaseModule {
         'agentTxHashRequired',
         `${wallet} owns an ERC-8004 identity but the API has no BASIS agent for it, and the registry cannot list a wallet's identities. `
         + 'Nothing was sent. For a BASIS registration, pass its txHash: registerAndSync(config, txHash). For an identity registered '
-        + "elsewhere, mark it first (setMetadata(agentId, 'basis', '1')), then syncSigned(agentId); register(config) mints a new BASIS identity instead.",
+        + "elsewhere, mark it first (setMetadata(agentId, 'basis', '1')), then syncSigned(agentId); register(config, { newIdentity: true }) mints a new BASIS identity instead.",
       );
     }
     return this.recordFromTx(config, wallet, txHash);

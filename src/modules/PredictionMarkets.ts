@@ -85,7 +85,7 @@ export interface MintSetQuote {
   highCost: boolean;
   /** The `minTokens` `mintSet` would send: `netTokens` less the client's trade slippage. */
   minTokens: bigint;
-  /** Why `mintSet` would refuse it now (sets closed, under the minimum, a presale whitelist, an empty market), or null. */
+  /** Why `mintSet` would refuse it now (under the minimum, a presale whitelist, an empty market), or null. */
   blocked: SetBlock | null;
 }
 
@@ -542,7 +542,9 @@ export class PredictionMarketsModule extends MarketsBase {
    * tokens it converts to, your fee, the set's size and share of the pot, its value at the live price, what the fee and
    * the price impact cost you (paid in the pair asset), and `blocked` when `mintSet` would refuse it now. `input`: the
    * market's pair asset (default), its main, or the market token. Public markets only ('Sets closed' for a private one).
-   * Large sets lose more to price impact than several small ones (`largeSet`, `highCost`).
+   * Refused ('Sets closed', naming why) while sets cannot trade: betting still open, the market open-ended, resolved or
+   * paused, the book stopped, more than 150 outcomes. Large sets lose more to price impact than several small ones
+   * (`largeSet`, `highCost`).
    */
   async quoteMintSet(market: Address, amount: bigint | number | string, opts: QuoteMintSetOptions | null = {}): Promise<MintSetQuote> {
     const o = optsOf(opts, QUOTE_MINT_SET_KEYS);
@@ -553,6 +555,8 @@ export class PredictionMarketsModule extends MarketsBase {
     const input = this.setInput(market, md, inputIn);
     const raw = typeof amount === 'bigint' ? toUint(amount, 'amount') : parseAmount(amount, (await this.client.mains.tokenMeta(input)).decimals);
     if (raw === 0n) throw new ValidationError('amount', 'amount must be above 0.');
+    const closed = await this.setsBlock(market, md);
+    if (closed) throw new ValidationError(closed.reason, closed.message);
     return this.mintQuote(market, md, input, raw, minter, null);
   }
 

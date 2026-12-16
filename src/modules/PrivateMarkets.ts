@@ -202,7 +202,7 @@ export class PrivateMarketsModule extends MarketsBase {
    */
   protected async precheckBuyHost(market: Address, md: MarketData, buyer: Address, closed: BuyBlock | null): Promise<BuyBlock | null> {
     const [canBuy, firstVote] = await Promise.all([
-      md.isPrivate ? this.canUserBuy(market, buyer) : Promise.resolve(true),
+      md.isPrivate ? this.invited(market, buyer) : Promise.resolve(true),
       this.getFirstVoteTime(market),
     ]);
     if (!canBuy) return { reason: 'not invited', message: `Market ${market} is invite-only and ${buyer} is not on its buyer list.` };
@@ -473,14 +473,22 @@ export class PrivateMarketsModule extends MarketsBase {
   }
 
   /**
-   * May `user` bet on this invite-only market? The creator is always allowed (set at creation, with
-   * no `PrivateBuyerSet` event). The whole invite list is in the API: `client.api.getMarket(market).invited` /
-   * `invitedCount` (built from `PrivateBuyerSet`, so it never lists the creator); a wallet's voter and buyer roles:
-   * `client.api.getWalletRoles(wallet).privateMarkets`.
+   * Does the invite rule let `user` bet on this private market? True on a market that is not invite-only (anyone may
+   * bet there); on an invite-only one, true for an invited wallet and for the creator (always allowed, set at creation,
+   * with no `PrivateBuyerSet` event). Only the invite rule: whether betting is open now is `checkBuy`'s answer. A market
+   * not on the private host: ValidationError('unknown market'). The whole invite list is in the API:
+   * `client.api.getMarket(market).invited` / `invitedCount` (built from `PrivateBuyerSet`, so it never lists the
+   * creator); a wallet's voter and buyer roles: `client.api.getWalletRoles(wallet).privateMarkets`.
    */
   async canUserBuy(market: Address, user: Address): Promise<boolean> {
     market = toAddress(market, 'market');
     user = toAddress(user, 'user');
+    const md = await this.requireMarket(market);
+    return md.isPrivate ? this.invited(market, user) : true;
+  }
+
+  /** The host's invite list: `user` invited to (or the creator of) invite-only `market`. */
+  private async invited(market: Address, user: Address): Promise<boolean> {
     return this.publicClient.readContract({ address: this.address, abi: TrancheMarketPrivateAbi, functionName: 'userCanBuyEvent', args: [market, user] });
   }
 

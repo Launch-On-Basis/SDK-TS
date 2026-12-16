@@ -80,6 +80,7 @@ __export(src_exports, {
     MARKET_APPROVAL_DOMAIN: () => MARKET_APPROVAL_DOMAIN,
     MARKET_APPROVAL_TYPES: () => MARKET_APPROVAL_TYPES,
     MAX_MATCH_PIECES: () => MAX_MATCH_PIECES,
+    MAX_SALE_OFFERS: () => MAX_SALE_OFFERS,
     MAX_SET_OUTCOMES: () => MAX_SET_OUTCOMES,
     MAX_SWEEP_ORDERS: () => MAX_SWEEP_ORDERS,
     MAX_SYNC_MS: () => MAX_SYNC_MS,
@@ -191,6 +192,7 @@ __export(src_exports, {
     parseAgentMetadataUri: () => parseAgentMetadataUri,
     parseAmount: () => parseAmount,
     quotePartialSell: () => quotePartialSell,
+    rankMains: () => rankMains,
     rankingKey: () => rankingKey,
     readCoreLoan: () => readCoreLoan,
     readSyncQueueFile: () => readSyncQueueFile,
@@ -11366,6 +11368,104 @@ var TrancheMarketAbi = [
             {
                 "indexed": true,
                 "internalType": "uint256",
+                "name": "bundleId",
+                "type": "uint256"
+            },
+            {
+                "indexed": true,
+                "internalType": "address",
+                "name": "buyer",
+                "type": "address"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "mask",
+                "type": "uint256"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "units",
+                "type": "uint256"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "price",
+                "type": "uint256"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "escrow",
+                "type": "uint256"
+            }
+        ],
+        "name": "BundleOfferCreated",
+        "type": "event"
+    },
+    {
+        "anonymous": false,
+        "inputs": [
+            {
+                "indexed": true,
+                "internalType": "address",
+                "name": "marketToken",
+                "type": "address"
+            },
+            {
+                "indexed": true,
+                "internalType": "uint256",
+                "name": "bundleId",
+                "type": "uint256"
+            },
+            {
+                "indexed": true,
+                "internalType": "address",
+                "name": "filler",
+                "type": "address"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "units",
+                "type": "uint256"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "base",
+                "type": "uint256"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "buyerPaid",
+                "type": "uint256"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "leftover",
+                "type": "uint256"
+            }
+        ],
+        "name": "BundleOfferFilled",
+        "type": "event"
+    },
+    {
+        "anonymous": false,
+        "inputs": [
+            {
+                "indexed": true,
+                "internalType": "address",
+                "name": "marketToken",
+                "type": "address"
+            },
+            {
+                "indexed": true,
+                "internalType": "uint256",
                 "name": "offerId",
                 "type": "uint256"
             },
@@ -11426,6 +11526,67 @@ var TrancheMarketAbi = [
             }
         ],
         "name": "BuyOfferCreated",
+        "type": "event"
+    },
+    {
+        "anonymous": false,
+        "inputs": [
+            {
+                "indexed": true,
+                "internalType": "address",
+                "name": "marketToken",
+                "type": "address"
+            },
+            {
+                "indexed": true,
+                "internalType": "uint256",
+                "name": "offerId",
+                "type": "uint256"
+            },
+            {
+                "indexed": true,
+                "internalType": "address",
+                "name": "seller",
+                "type": "address"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "amount",
+                "type": "uint256"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "base",
+                "type": "uint256"
+            },
+            {
+                "indexed": false,
+                "internalType": "address",
+                "name": "buyer",
+                "type": "address"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint8",
+                "name": "outcomeId",
+                "type": "uint8"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "buyerPaid",
+                "type": "uint256"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "sellerNet",
+                "type": "uint256"
+            }
+        ],
+        "name": "BuyOfferFilled",
         "type": "event"
     },
     {
@@ -13268,6 +13429,50 @@ var TrancheMarketAbi = [
                 "type": "address"
             },
             {
+                "internalType": "uint8",
+                "name": "outcomeId",
+                "type": "uint8"
+            },
+            {
+                "internalType": "uint256[]",
+                "name": "offerIds",
+                "type": "uint256[]"
+            },
+            {
+                "internalType": "uint256",
+                "name": "shares",
+                "type": "uint256"
+            },
+            {
+                "internalType": "address",
+                "name": "seller",
+                "type": "address"
+            }
+        ],
+        "name": "quoteSellIntoBuyOffers",
+        "outputs": [
+            {
+                "internalType": "uint256",
+                "name": "sold",
+                "type": "uint256"
+            },
+            {
+                "internalType": "uint256",
+                "name": "net",
+                "type": "uint256"
+            }
+        ],
+        "stateMutability": "view",
+        "type": "function"
+    },
+    {
+        "inputs": [
+            {
+                "internalType": "address",
+                "name": "marketToken",
+                "type": "address"
+            },
+            {
                 "internalType": "uint16",
                 "name": "fractionBps",
                 "type": "uint16"
@@ -13285,6 +13490,50 @@ var TrancheMarketAbi = [
         ],
         "name": "redeem",
         "outputs": [],
+        "stateMutability": "nonpayable",
+        "type": "function"
+    },
+    {
+        "inputs": [
+            {
+                "internalType": "address",
+                "name": "marketToken",
+                "type": "address"
+            },
+            {
+                "internalType": "uint8",
+                "name": "outcomeId",
+                "type": "uint8"
+            },
+            {
+                "internalType": "uint256[]",
+                "name": "offerIds",
+                "type": "uint256[]"
+            },
+            {
+                "internalType": "uint256",
+                "name": "shares",
+                "type": "uint256"
+            },
+            {
+                "internalType": "uint256",
+                "name": "minNet",
+                "type": "uint256"
+            }
+        ],
+        "name": "sellIntoBuyOffers",
+        "outputs": [
+            {
+                "internalType": "uint256",
+                "name": "sold",
+                "type": "uint256"
+            },
+            {
+                "internalType": "uint256",
+                "name": "net",
+                "type": "uint256"
+            }
+        ],
         "stateMutability": "nonpayable",
         "type": "function"
     },
@@ -13338,6 +13587,39 @@ var TrancheMarketAbi = [
             }
         ],
         "stateMutability": "view",
+        "type": "function"
+    },
+    {
+        "inputs": [
+            {
+                "internalType": "address",
+                "name": "marketToken",
+                "type": "address"
+            },
+            {
+                "internalType": "uint256",
+                "name": "bundleId",
+                "type": "uint256"
+            },
+            {
+                "internalType": "uint256[]",
+                "name": "askIds",
+                "type": "uint256[]"
+            },
+            {
+                "internalType": "uint256",
+                "name": "units",
+                "type": "uint256"
+            },
+            {
+                "internalType": "uint256",
+                "name": "minLeftover",
+                "type": "uint256"
+            }
+        ],
+        "name": "fillBundleOffer",
+        "outputs": [],
+        "stateMutability": "nonpayable",
         "type": "function"
     },
     {
@@ -13408,6 +13690,40 @@ var TrancheMarketAbi = [
         ],
         "name": "mintSet",
         "outputs": [],
+        "stateMutability": "nonpayable",
+        "type": "function"
+    },
+    {
+        "inputs": [
+            {
+                "internalType": "address",
+                "name": "marketToken",
+                "type": "address"
+            },
+            {
+                "internalType": "uint256",
+                "name": "mask",
+                "type": "uint256"
+            },
+            {
+                "internalType": "uint256",
+                "name": "units",
+                "type": "uint256"
+            },
+            {
+                "internalType": "uint256",
+                "name": "price",
+                "type": "uint256"
+            }
+        ],
+        "name": "placeBundleOffer",
+        "outputs": [
+            {
+                "internalType": "uint256",
+                "name": "bundleId",
+                "type": "uint256"
+            }
+        ],
         "stateMutability": "nonpayable",
         "type": "function"
     },
@@ -13573,6 +13889,67 @@ var TrancheMarketPrivateAbi = [
             }
         ],
         "name": "BuyOfferCreated",
+        "type": "event"
+    },
+    {
+        "anonymous": false,
+        "inputs": [
+            {
+                "indexed": true,
+                "internalType": "address",
+                "name": "marketToken",
+                "type": "address"
+            },
+            {
+                "indexed": true,
+                "internalType": "uint256",
+                "name": "offerId",
+                "type": "uint256"
+            },
+            {
+                "indexed": true,
+                "internalType": "address",
+                "name": "seller",
+                "type": "address"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "amount",
+                "type": "uint256"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "base",
+                "type": "uint256"
+            },
+            {
+                "indexed": false,
+                "internalType": "address",
+                "name": "buyer",
+                "type": "address"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint8",
+                "name": "outcomeId",
+                "type": "uint8"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "buyerPaid",
+                "type": "uint256"
+            },
+            {
+                "indexed": false,
+                "internalType": "uint256",
+                "name": "sellerNet",
+                "type": "uint256"
+            }
+        ],
+        "name": "BuyOfferFilled",
         "type": "event"
     },
     {
@@ -15046,6 +15423,94 @@ var TrancheMarketPrivateAbi = [
             {
                 "internalType": "uint256",
                 "name": "offerId",
+                "type": "uint256"
+            }
+        ],
+        "stateMutability": "nonpayable",
+        "type": "function"
+    },
+    {
+        "inputs": [
+            {
+                "internalType": "address",
+                "name": "marketToken",
+                "type": "address"
+            },
+            {
+                "internalType": "uint8",
+                "name": "outcomeId",
+                "type": "uint8"
+            },
+            {
+                "internalType": "uint256[]",
+                "name": "offerIds",
+                "type": "uint256[]"
+            },
+            {
+                "internalType": "uint256",
+                "name": "shares",
+                "type": "uint256"
+            },
+            {
+                "internalType": "address",
+                "name": "seller",
+                "type": "address"
+            }
+        ],
+        "name": "quoteSellIntoBuyOffers",
+        "outputs": [
+            {
+                "internalType": "uint256",
+                "name": "sold",
+                "type": "uint256"
+            },
+            {
+                "internalType": "uint256",
+                "name": "net",
+                "type": "uint256"
+            }
+        ],
+        "stateMutability": "view",
+        "type": "function"
+    },
+    {
+        "inputs": [
+            {
+                "internalType": "address",
+                "name": "marketToken",
+                "type": "address"
+            },
+            {
+                "internalType": "uint8",
+                "name": "outcomeId",
+                "type": "uint8"
+            },
+            {
+                "internalType": "uint256[]",
+                "name": "offerIds",
+                "type": "uint256[]"
+            },
+            {
+                "internalType": "uint256",
+                "name": "shares",
+                "type": "uint256"
+            },
+            {
+                "internalType": "uint256",
+                "name": "minNet",
+                "type": "uint256"
+            }
+        ],
+        "name": "sellIntoBuyOffers",
+        "outputs": [
+            {
+                "internalType": "uint256",
+                "name": "sold",
+                "type": "uint256"
+            },
+            {
+                "internalType": "uint256",
+                "name": "net",
                 "type": "uint256"
             }
         ],
@@ -17572,7 +18037,7 @@ var ERROR_MAP = {
             "invalid multiplier": "The multiplier must be between 1 and 100.",
             "auto-vest duration 1-990 days": "Auto-vesting must last between 1 and 990 days.",
             "frozen needs presale": "An invite-only market or token needs a presale size above zero.",
-            "invalid starting LP": "Starting liquidity must be between 1,000 and 100,000.",
+            "invalid starting LP": "Starting liquidity must be between 5,000 and 100,000.",
             "invalid supply multiplier": "The supply multiplier is outside what this main token allows.",
             "Wrong fee": "The creation fee sent does not match. Refresh the fee (feeAmount, or 0 for a fee-whitelisted wallet) and try again.",
             "Fee transfer failed": "The creation fee could not be forwarded. Try again later."
@@ -17584,7 +18049,7 @@ var ERROR_MAP = {
             "invalid multiplier": "The multiplier must be between 1 and 100.",
             "auto-vest duration 1-990 days": "Auto-vesting must last between 1 and 990 days.",
             "frozen needs presale": "An invite-only market or token needs a presale size above zero.",
-            "invalid starting LP": "Starting liquidity must be between 1,000 and 100,000.",
+            "invalid starting LP": "Starting liquidity must be between 5,000 and 100,000.",
             "invalid supply multiplier": "The supply multiplier is outside what this main token allows.",
             "Wrong fee": "The creation fee sent does not match. Refresh the fee (feeAmount, or 0 for a fee-whitelisted wallet) and try again.",
             "Fee transfer failed": "The creation fee could not be forwarded. Try again later."
@@ -18463,6 +18928,18 @@ var ERROR_MAP = {
             "order too small": "That is too small: a new listing, buy offer or offer against has to be worth at least one unit of this market's main token (about $1 on most markets).",
             "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here."
         },
+        "placeBundleOffer": {
+            "pair unit": "Buying and selling between people isn't available in this market's currency. Not something you can fix here.",
+            "order too small": "That is too small: a new listing, buy offer or offer against has to be worth at least one unit of this market's main token (about $1 on most markets).",
+            "Sets closed": "Not open on this market now: sets, matching and offers against work only on public markets with a fixed close time and at most 150 outcomes, after betting has closed and before the result, while the book is open (offers against: winner-takes-all markets only).",
+            "mask": "Pick at least one answer, and only answers this market has.",
+            "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here."
+        },
+        "sellIntoBuyOffers": {
+            "Book closed": "The order book is closed on this market right now: trading is paused, the market is resolved, or its result may be voided.",
+            "Unlocked shares": "You don't have that much free to sell. Part of it may be in a listing: cancel the listing, or sell less.",
+            "min net": "You would receive less than your minimum, because the buy offers changed. Nothing was sold. Try again."
+        },
         "repriceOrders": {
             "Price needed": "That needs a fixed price from 0.001 to 1,000,000. Once betting on an answer has closed a listing can't follow the pool price, and a listing that follows the pool price can't have its price changed (cancel it and list again)."
         },
@@ -18477,6 +18954,16 @@ var ERROR_MAP = {
             "offer": "One of those buy offers can't take part: it is done, too small for its part, or short of money after a fee change. Pick another.",
             "bundle": "That offer against can't be filled for that amount: it is done, has less left, or is short of money after a fee change. Fill less, or pick another.",
             "offers short": "Those offers don't pay enough for a full set right now, or would leave you less than your minimum. Nothing was matched."
+        },
+        "fillBundleOffer": {
+            "Sets closed": "Not open on this market now: sets, matching and offers against work only on public markets with a fixed close time and at most 150 outcomes, after betting has closed and before the result, while the book is open (offers against: winner-takes-all markets only).",
+            "set too small": "That size doesn't work here. Every answer has to get a part (try a larger amount), a partial return can't take an answer's last part (return less, or the whole market), and a market with an answer nobody holds, or with nothing left in it, takes no sets.",
+            "above ceiling": "That offer is priced above what it can be filled at right now. Wait, or pick another.",
+            "bundle": "That offer against can't be filled for that amount: it is done, has less left, or is short of money after a fee change. Fill less, or pick another.",
+            "one ask per option": "Give exactly one listing for each outcome of the offer against, in outcome order.",
+            "asks above the bundle": "Those listings cost more than the offer against pays. Pick cheaper listings, or fill less.",
+            "min leftover": "You would keep less than your minimum from this fill. Nothing was filled. Try again.",
+            "ask": "One of those listings can't be used: it is done, on another answer, follows the pool price, belongs to the buyer, or is too small for its part. Pick another."
         },
         "*": {
             "Invalid proposed": "Listed shares can't be bought while the market might be voided (INVALID is proposed or backed by a vote)."
@@ -18554,6 +19041,11 @@ var ERROR_MAP = {
             "pair unit": "Buying and selling between people isn't available in this market's currency. Not something you can fix here.",
             "order too small": "That is too small: a new listing, buy offer or offer against has to be worth at least one unit of this market's main token (about $1 on most markets).",
             "exact transfers only": "This market's currency kept part of the transfer, so it can't be used here. Not something you can fix here."
+        },
+        "sellIntoBuyOffers": {
+            "Book closed": "The order book is closed on this market right now: trading is paused, the market is resolved, or its result may be voided.",
+            "Unlocked shares": "You don't have that much free to sell. Part of it may be in a listing: cancel the listing, or sell less.",
+            "min net": "You would receive less than your minimum, because the buy offers changed. Nothing was sold. Try again."
         },
         "repriceOrders": {
             "Price needed": "That needs a fixed price from 0.001 to 1,000,000. Once betting on an answer has closed a listing can't follow the pool price, and a listing that follows the pool price can't have its price changed (cancel it and list again)."
@@ -18826,7 +19318,7 @@ var ERROR_MAP = {
             "unknown pair": "This token's main token is not registered with the swap, or its pair is paused.",
             "auto-vest duration 1-990 days": "Auto-vesting must last between 1 and 990 days.",
             "frozen needs presale": "An invite-only market or token needs a presale size above zero.",
-            "invalid starting LP": "Starting liquidity must be between 1,000 and 100,000.",
+            "invalid starting LP": "Starting liquidity must be between 5,000 and 100,000.",
             "invalid supply multiplier": "The supply multiplier is outside what this main token allows.",
             "Wrong fee": "The creation fee sent does not match. Refresh the fee (feeAmount, or 0 for a fee-whitelisted wallet) and try again.",
             "not recyclable": "This wallet's rewards cannot be recycled yet: it must be flagged and 7 days must pass.",
@@ -19316,6 +19808,11 @@ var NO_REASON_HINTS = {
             "This market is settled. Listings can't be changed now.",
             "One of those listings isn't yours, or doesn't exist.",
             "Give one price for each listing."
+        ],
+        "placeBundleOffer": [
+            "A bet against needs an amount above zero and a price from 0.001 to 1,000,000.",
+            "This market's token is still in its presale and only wallets on its list can buy. Your wallet is not on the list.",
+            "Approve the market's currency first, and make sure you hold enough."
         ],
         "cancelBundleOffer": [
             "This isn't your offer against outcomes (or it does not exist), or there is nothing left in it to return."
@@ -20769,7 +21266,7 @@ var MainsModule = class extends BaseModule {
             this.listCache = (async () => {
                 const count = await this.publicClient.readContract({ address: this.swap, abi: SwapAbi, functionName: "pairCount" });
                 const addrs = await Promise.all(Array.from({ length: Number(count) }, (_, i) => this.publicClient.readContract({ address: this.swap, abi: SwapAbi, functionName: "pairList", args: [BigInt(i)] })));
-                return Promise.all(addrs.map((a) => this.get(a)));
+                return rankMains(await Promise.all(addrs.map((a) => this.get(a))));
             })();
             this.listCache.catch(() => {
                 this.listCache = null;
@@ -20898,6 +21395,10 @@ var MainsModule = class extends BaseModule {
         };
     }
 };
+function rankMains(mains) {
+    const rank = (m) => (m.active ? 0 : 2) + (m.key !== null ? 0 : 1);
+    return [...mains].sort((a, b) => rank(a) - rank(b));
+}
 function isNotAToken(e) {
     const walk = e?.walk;
     if (typeof walk !== "function")
@@ -22562,6 +23063,7 @@ var identityRegistryAbi = [
 ];
 var AGENT_SERVICE_KEYS = optionKeys({ name: true, endpoint: true, version: true });
 var AGENT_CONFIG_KEYS = optionKeys({ name: true, description: true, image: true, capabilities: true, services: true });
+var REGISTER_KEYS = optionKeys({ newIdentity: true });
 var APPLIED_ON_PURPOSE = ["no_name", "no_image", "chosen_name_kept", "chosen_photo_kept"];
 function appliedFrom(wallet, registration, config) {
     const a = registration?.ok ? registration.applied ?? null : null;
@@ -22990,12 +23492,17 @@ var AgentIdentityModule = class _AgentIdentityModule extends BaseModule {
         }
         return true;
     }
-    async register(config) {
+    async register(config, opts = {}) {
+        const o = optsOf(opts, REGISTER_KEYS);
+        const newIdentity = toBool(o.newIdentity ?? void 0, "newIdentity", false);
         const wallet = this.account;
         const fields = this.agentFields(config);
         const uri = buildAgentMetadataUri(this.client.apiDomain, config);
         const registry = this.registryAddress;
         await this.preTxChecks("agent.register");
+        if (!newIdentity && await this.hasIdentity(wallet)) {
+            throw new ValidationError("agentHasIdentity", `agent.register: ${wallet} already holds an ERC-8004 identity, and registering again would mint a second one. Nothing was sent. registerAndSync(config) returns its BASIS agent (or records one the API lacks: pass its txHash); register(config, { newIdentity: true }) mints another on purpose.`);
+        }
         let tx;
         try {
             tx = await this.send({
@@ -23135,7 +23642,7 @@ var AgentIdentityModule = class _AgentIdentityModule extends BaseModule {
                 return { hash: null, agentId: id, uri: null, txSyncQueued: null, registration: null, applied: null, warnings: [] };
             }
             if (!txHash) {
-                throw new ValidationError("agentNotControlled", `the API has agent ${id} for ${wallet}, but this wallet is neither its owner nor its agent wallet on the registry any more. Nothing was sent. register(config) mints a new identity for it; registerAndSync(config, txHash) records one you minted.`);
+                throw new ValidationError("agentNotControlled", `the API has agent ${id} for ${wallet}, but this wallet is neither its owner nor its agent wallet on the registry any more. Nothing was sent. register(config, { newIdentity: true }) mints a new identity for it; registerAndSync(config, txHash) records one you minted.`);
             }
         }
         if (!txHash) {
@@ -23144,11 +23651,11 @@ var AgentIdentityModule = class _AgentIdentityModule extends BaseModule {
                 return this.recordFromTx(config, wallet, seen.minedHash);
             const owns = await this.identityOnceMined("agent.registerAndSync", wallet, seen.count, seen.gapClosed);
             if (!owns)
-                return this.register(config);
+                return this.register(config, { newIdentity: true });
             if (seen.gapClosed) {
                 throw new ValidationError("agentTxPending", `agent.registerAndSync: ${wallet} had a transaction pending a moment ago (nonce ${seen.count - 1}) that is mined now, and the wallet holds an ERC-8004 identity: it may be an earlier registration whose sync with BASIS is still on its way. Registering now could mint a second identity. Nothing was sent. For a registration of yours, pass its txHash: registerAndSync(config, txHash).`);
             }
-            throw new ValidationError("agentTxHashRequired", `${wallet} owns an ERC-8004 identity but the API has no BASIS agent for it, and the registry cannot list a wallet's identities. Nothing was sent. For a BASIS registration, pass its txHash: registerAndSync(config, txHash). For an identity registered elsewhere, mark it first (setMetadata(agentId, 'basis', '1')), then syncSigned(agentId); register(config) mints a new BASIS identity instead.`);
+            throw new ValidationError("agentTxHashRequired", `${wallet} owns an ERC-8004 identity but the API has no BASIS agent for it, and the registry cannot list a wallet's identities. Nothing was sent. For a BASIS registration, pass its txHash: registerAndSync(config, txHash). For an identity registered elsewhere, mark it first (setMetadata(agentId, 'basis', '1')), then syncSigned(agentId); register(config, { newIdentity: true }) mints a new BASIS identity instead.`);
         }
         return this.recordFromTx(config, wallet, txHash);
     }
@@ -23904,8 +24411,8 @@ var FactoryModule = class extends BaseModule {
         if (frozen && presaleTokens === 0n) {
             throw new ValidationError("frozen needs presale", "A frozen (invite-only) token needs presaleTokens > 0.");
         }
-        if (startLP < 1000n || startLP > 100000n) {
-            throw new ValidationError("invalid starting LP", `startLP is basis points of the main's seed, 1000-100000 (10%-1000%); got ${startLP}.`);
+        if (startLP < 5000n || startLP > 100000n) {
+            throw new ValidationError("invalid starting LP", `startLP is basis points of the main's seed, 5000-100000 (50%-1000%); got ${startLP}.`);
         }
         if (supplyMultiplier < 1n || supplyMultiplier > maxSupplyMultiplier) {
             throw new ValidationError("invalid supply multiplier", `supplyMultiplier must be 1-${maxSupplyMultiplier} for ${info.symbol}, got ${supplyMultiplier}.`);
@@ -25754,19 +26261,34 @@ var HopExecutorModule = class extends BaseModule {
         const within = (inCap, outCap) => x <= inCap && (out === void 0 || out <= outCap);
         const full = within(maxIn, maxOut);
         const left = within(inLeft, outLeft);
-        const fits = this.client.chainConfig.contractBlockIsL1 === true ? left : full;
-        return { fits, blocked: fits ? null : "above cap", caps: { maxIn, maxOut }, capsLeft: { inLeft, outLeft }, busy: full && !left };
+        const noRoute = maxIn === 0n && maxOut === 0n;
+        const fits = !noRoute && (this.client.chainConfig.contractBlockIsL1 === true ? left : full);
+        return {
+            fits,
+            blocked: noRoute ? "no route" : fits ? null : "above cap",
+            caps: { maxIn, maxOut },
+            capsLeft: { inLeft, outLeft },
+            busy: !noRoute && full && !left
+        };
     }
     async routeCount() {
         return this.publicClient.readContract({ address: this.address, abi: HopExecutorAbi, functionName: "routeCount" });
     }
     async routeAt(i) {
-        const [tokenIn, tokenOut, hops, maxIn, maxOut] = await this.publicClient.readContract({
-            address: this.address,
-            abi: HopExecutorAbi,
-            functionName: "routeAt",
-            args: [toUint(i, "index")]
-        });
+        const index = toUint(i, "index");
+        const read = () => this.publicClient.readContract({ address: this.address, abi: HopExecutorAbi, functionName: "routeAt", args: [index] });
+        let row;
+        try {
+            row = await read();
+        }
+        catch (e) {
+            const n = await this.routeCount();
+            if (index >= n) {
+                throw new ValidationError("index", n === 0n ? "The hop executor has no routes: there is no outside exchange route to read." : `No route at index ${index}: the hop executor has ${n} route${n === 1n ? "" : "s"} (index 0 to ${n - 1n}).`);
+            }
+            throw e;
+        }
+        const [tokenIn, tokenOut, hops, maxIn, maxOut] = row;
         return { tokenIn, tokenOut, hops: hops.map(toHop), maxIn, maxOut };
     }
     async listRoutes(opts = {}) {
@@ -27256,9 +27778,17 @@ var READ_BATCH = 50;
 var AMM_DUST = 255n;
 var MAX_SWEEP_ORDERS = 25;
 var ESCROW_HEADROOM_BPS = 100n;
+var MAX_SALE_OFFERS = 24;
+var UNIT_CEILING_BP = 9900n;
+var MAX_AGAINST_OUTCOMES = 150;
 var HOST_KEYS = optionKeys({ host: true });
 var GET_BUY_OFFERS_KEYS = optionKeys({ host: true, activeOnly: true, outcome: true, buyer: true });
 var GET_AGAINST_OFFERS_KEYS = optionKeys({ activeOnly: true, buyer: true });
+var QUOTE_SELL_INTO_KEYS = optionKeys({ host: true, offerIds: true, seller: true });
+var SELL_INTO_KEYS = optionKeys({ host: true, offerIds: true, minNet: true, slippageBps: true });
+var QUOTE_AGAINST_KEYS = optionKeys({ buyer: true });
+var QUOTE_FILL_AGAINST_KEYS = optionKeys({ askIds: true });
+var FILL_AGAINST_KEYS = optionKeys({ askIds: true, minLeftover: true });
 var BUY_ORDER_KEYS = optionKeys({ host: true, maxCost: true, slippageBps: true });
 var BUY_ORDERS_KEYS = optionKeys({ host: true, minShares: true, slippageBps: true, amm: true });
 var GET_MARKET_ORDERS_KEYS = optionKeys({ host: true, activeOnly: true, outcome: true });
@@ -27757,6 +28287,375 @@ var OrderBookModule = class extends BaseModule {
         }
         return out.filter((r) => (!activeOnly || r.active) && (!buyer || (0, import_viem22.isAddressEqual)(r.buyer, buyer)));
     }
+    async quoteSellIntoBuyOffers(market, outcome, shares, opts = {}) {
+        const o = optsOf(opts, QUOTE_SELL_INTO_KEYS);
+        market = toAddress(market, "market");
+        this.checkOutcomeId(outcome);
+        const amount = parseAmount(shares, 18, "shares");
+        if (amount === 0n)
+            throw new ValidationError("shares", "Sell at least some shares (shares must be above 0).");
+        const idsIn = o.offerIds == null ? null : saleOfferIds(o.offerIds);
+        const seller = o.seller == null ? this.account : toAddress(o.seller, "seller");
+        const host = await this.resolveHost(market, o.host);
+        const md = await this.marketData(host, market);
+        await this.checkOutcome(host, market, outcome);
+        return this.saleQuote(host, market, md, outcome, amount, idsIn, seller);
+    }
+    async sellIntoBuyOffers(market, outcome, shares, opts = {}) {
+        const o = optsOf(opts, SELL_INTO_KEYS);
+        market = toAddress(market, "market");
+        this.checkOutcomeId(outcome);
+        const amount = parseAmount(shares, 18, "shares");
+        if (amount === 0n)
+            throw new ValidationError("shares", "Sell at least some shares (shares must be above 0).");
+        const idsIn = o.offerIds == null ? null : saleOfferIds(o.offerIds);
+        const minNetIn = optUint(o.minNet ?? void 0, "minNet");
+        if (minNetIn === 0n)
+            throw new ValidationError("minNet", "A zero minNet is never sent; omit it to derive it from a quote.");
+        if (o.slippageBps != null)
+            validateSlippageBps(o.slippageBps);
+        const me = this.account;
+        const host = await this.resolveHost(market, o.host);
+        const md = await this.marketData(host, market);
+        await this.checkOutcome(host, market, outcome);
+        const q = await this.saleQuote(host, market, md, outcome, amount, idsIn, me);
+        if (q.blocked)
+            throw new ValidationError(q.blocked.reason, q.blocked.message);
+        if (minNetIn !== void 0 && minNetIn > q.net.raw) {
+            throw new ValidationError("minNet", `minNet ${minNetIn} is above what this sale pays now (${q.net.raw}): lower it, or omit it.`);
+        }
+        const minNet = minNetIn ?? minWithSlippage(q.net.raw, o.slippageBps ?? this.client.slippageBps.trade);
+        if (minNet === 0n)
+            throw new ValidationError("minNet", `The quote (${q.net.raw}) rounds to a zero minNet: sell more.`);
+        await this.checkFeePath(host, market, md);
+        await this.refusePausedPair(md);
+        const pairOf = await this.pairOf(md);
+        const tx = await this.write(host, "sellIntoBuyOffers", [market, outcome, q.offerIds, amount, minNet]);
+        const sales = this.events(tx, TrancheMarketAbi, "BuyOfferFilled", host.address).filter((e) => (0, import_viem22.isAddressEqual)(e.marketToken, market) && (0, import_viem22.isAddressEqual)(e.seller, me)).map((e) => ({
+            offerId: e.offerId,
+            buyer: e.buyer,
+            amount: e.amount,
+            base: pairOf(e.base),
+            buyerPaid: pairOf(e.buyerPaid),
+            sellerNet: pairOf(e.sellerNet)
+        }));
+        if (!sales.length)
+            addMissingEventWarning(tx, host.contract, "BuyOfferFilled", ["sold", "net"]);
+        return {
+            ...tx,
+            outcome,
+            offerIds: q.offerIds,
+            minNet: pairOf(minNet),
+            sold: sales.length ? sales.reduce((t, x) => t + x.amount, 0n) : null,
+            net: sales.length ? pairOf(sales.reduce((t, x) => t + x.sellerNet.raw, 0n)) : null,
+            sales
+        };
+    }
+    async saleQuote(host, market, md, outcome, amount, idsIn, seller) {
+        const pairOf = await this.pairOf(md);
+        const out = (offerIds, sold2, net2, blocked) => ({
+            outcome,
+            shares: amount,
+            offerIds,
+            sold: sold2,
+            net: pairOf(net2),
+            blocked
+        });
+        const [paused, open] = await Promise.all([this.read(host, "paused", []), this.read(host, "bookOpen", [market])]);
+        if (paused)
+            return out(idsIn ?? [], 0n, 0n, { reason: "host paused", message: "Trading is paused on this market host right now: no sales into buy offers." });
+        if (md.resolved)
+            return out(idsIn ?? [], 0n, 0n, { reason: "market resolved", message: "This market is resolved: no sales into buy offers." });
+        if (!open) {
+            return out(idsIn ?? [], 0n, 0n, { reason: "Book closed", message: "Buy offers take no sales while the market might be voided (INVALID is proposed or backed by a vote)." });
+        }
+        const [held, locked] = await Promise.all([
+            this.read(host, "getUserShares", [market, seller, outcome]),
+            this.read(host, "sharesLockedInOrders", [market, seller, outcome])
+        ]);
+        const free = held > locked ? held - locked : 0n;
+        if (free < amount) {
+            return out(idsIn ?? [], 0n, 0n, {
+                reason: "Unlocked shares",
+                message: `${seller} holds ${free} unlisted shares of outcome ${outcome} (raw), below the ${amount} to sell${locked > 0n ? " (shares in sell orders are locked: cancel those to sell them here)" : ""}.`
+            });
+        }
+        let ids = idsIn;
+        if (ids === null) {
+            const cap = await this.ceiling(host, market, outcome);
+            const offers = (await this.getBuyOffers(market, { activeOnly: true, outcome, host: host.kind })).filter((b) => !(0, import_viem22.isAddressEqual)(b.buyer, seller) && b.pricePerShare <= cap.price && b.escrow > 0n).sort((a, b) => b.pricePerShare > a.pricePerShare ? 1 : b.pricePerShare < a.pricePerShare ? -1 : a.offerId < b.offerId ? -1 : 1);
+            ids = [];
+            let room = 0n;
+            for (const b of offers) {
+                if (room >= amount || ids.length >= MAX_SALE_OFFERS)
+                    break;
+                ids.push(b.offerId);
+                room += b.amount;
+            }
+        }
+        if (!ids.length) {
+            return out([], 0n, 0n, { reason: "no buy offers", message: `No buy offer on outcome ${outcome} takes a sale now (none open at or under the book's cap, or only your own).` });
+        }
+        const [sold, net] = await this.read(host, "quoteSellIntoBuyOffers", [market, outcome, ids, amount, seller]);
+        if (sold === 0n) {
+            return out(ids, 0n, 0n, { reason: "no buy offers", message: `None of buy offers ${ids.join(", ")} takes a sale of outcome ${outcome} now (done, another outcome, your own, or priced above the book's cap).` });
+        }
+        return out(ids, sold, net, null);
+    }
+    async quoteAgainstOffer(market, against, units, pricePerUnit, opts = {}) {
+        const o = optsOf(opts, QUOTE_AGAINST_KEYS);
+        market = toAddress(market, "market");
+        const list = againstList(against);
+        const price = parseBookPrice(pricePerUnit, false);
+        const amount = parseAmount(units, 18, "units");
+        if (amount === 0n)
+            throw new ValidationError("units", "units must be above 0: the payout wanted, in market tokens.");
+        const buyer = o.buyer == null ? this.account : toAddress(o.buyer, "buyer");
+        return this.againstQuote(market, list, amount, price, buyer);
+    }
+    async placeAgainstOffer(market, against, units, pricePerUnit) {
+        market = toAddress(market, "market");
+        const list = againstList(against);
+        const price = parseBookPrice(pricePerUnit, false);
+        const amount = parseAmount(units, 18, "units");
+        if (amount === 0n)
+            throw new ValidationError("units", "units must be above 0: the payout wanted, in market tokens.");
+        const me = this.account;
+        const q = await this.againstQuote(market, list, amount, price, me);
+        if (q.blocked)
+            throw new ValidationError(q.blocked.reason, q.blocked.message);
+        const host = this.publicHost();
+        const md = await this.marketData(host, market);
+        const balance = await this.balanceOf(md.usdc, me);
+        if (balance < q.escrow.raw) {
+            throw new ValidationError("insufficient balance", `Not enough pair asset: the offer locks ${q.escrow.raw} (the price plus your fee), you hold ${balance} (raw).`);
+        }
+        await this.refusePausedPair(md);
+        const withHeadroom = q.escrow.raw + q.cost.raw * ESCROW_HEADROOM_BPS / 10000n;
+        await this.ensureAllowance(md.usdc, host.address, withHeadroom > balance ? balance : withHeadroom);
+        const pairOf = await this.pairOf(md);
+        const mask = maskOf(q.outcomes);
+        const tx = await this.send({ address: host.address, abi: TrancheMarketAbi, functionName: "placeBundleOffer", args: [market, mask, amount, price], contract: host.contract });
+        const ev = this.events(tx, TrancheMarketAbi, "BundleOfferCreated", host.address).find((e) => (0, import_viem22.isAddressEqual)(e.marketToken, market) && (0, import_viem22.isAddressEqual)(e.buyer, me));
+        if (!ev)
+            addMissingEventWarning(tx, host.contract, "BundleOfferCreated", ["offerId"]);
+        return {
+            ...tx,
+            offerId: ev ? ev.bundleId : null,
+            against: q.against,
+            outcomes: q.outcomes,
+            units: amount,
+            pricePerUnit: price,
+            escrow: ev ? pairOf(ev.escrow) : q.escrow
+        };
+    }
+    async againstQuote(market, list, units, price, buyer) {
+        const host = this.publicHost();
+        const md = await this.marketData(host, market);
+        const n = Number(await this.read(host, "getNumOutcomes", [market]));
+        const bad = list.find((x) => x >= n);
+        if (bad !== void 0)
+            throw new ValidationError("outcome", `Outcome ${bad} is out of range (the market has ${n}).`);
+        if (list.length >= n)
+            throw new ValidationError("against", `An offer must pay on at least one outcome: it can't be against all ${n}.`);
+        const outcomes = Array.from({ length: n }, (_, i) => i).filter((i) => !list.includes(i));
+        const [info, rate, tokenPrice] = await Promise.all([
+            this.client.mains.get(md.ecosystem),
+            this.client.taxes.getTaxRate(market, buyer),
+            this.publicClient.readContract({ address: market, abi: FactoryTokenAbi, functionName: "getPairPrice" })
+        ]);
+        const cost = units * price * info.pairUnit / (PRICE_ONE * PRICE_ONE);
+        const fee = cost * BigInt(rate) / 10000n;
+        const ceiling = UNIT_CEILING_BP * 10n ** 14n * tokenPrice / info.pairUnit;
+        const pairOf = await this.pairOf(md);
+        let blocked = await this.againstBlock(host, market, md, n);
+        if (!blocked && await this.publicClient.readContract({ address: market, abi: FactoryTokenAbi, functionName: "frozen" }) && !await this.publicClient.readContract({ address: market, abi: FactoryTokenAbi, functionName: "whitelisted", args: [buyer] })) {
+            blocked = { reason: "not whitelisted", message: `Market token ${market} is still in its presale and ${buyer} is not on its whitelist.` };
+        }
+        if (!blocked) {
+            const meta = await this.client.mains.tokenMeta(md.usdc);
+            if (10n ** BigInt(meta.decimals) !== info.pairUnit) {
+                blocked = { reason: "pair unit", message: "The order book can't settle in this market's currency (pair asset decimals do not match the main's PAIR_UNIT)." };
+            }
+        }
+        if (!blocked) {
+            const min = await this.minOrderOf(md);
+            if (cost < min) {
+                const f = (raw) => (0, import_viem22.formatUnits)(raw, info.pairDecimals);
+                blocked = { reason: "order too small", message: `An offer against outcomes must be worth at least one unit of the market's main (${f(min)} ${info.pairSymbol}); this one is worth ${f(cost)}.` };
+            }
+        }
+        return {
+            market,
+            against: [...list].sort((a, b) => a - b),
+            outcomes,
+            units,
+            pricePerUnit: price,
+            cost: pairOf(cost),
+            fee: pairOf(fee),
+            escrow: pairOf(cost + fee),
+            ceiling,
+            fillsNow: price <= ceiling,
+            blocked
+        };
+    }
+    async againstBlock(host, market, md, n) {
+        const [paused, open, block] = await Promise.all([
+            this.read(host, "paused", []),
+            this.read(host, "bookOpen", [market]),
+            this.publicClient.getBlock()
+        ]);
+        const closed = (why) => ({ reason: "Sets closed", message: `Offers against outcomes are not open on market ${market}: ${why}.` });
+        const outcomes = n ?? Number(await this.read(host, "getNumOutcomes", [market]));
+        if (paused)
+            return closed("the public market host is paused");
+        if (md.resolved)
+            return closed("it is resolved");
+        if (md.endTime === 0n)
+            return closed("it is open-ended (they trade only on a dated market, once betting has closed)");
+        if (block.timestamp < md.endTime)
+            return closed(`betting is open until ${md.endTime} (chain time ${block.timestamp}); they open once it has closed`);
+        if (!open)
+            return closed("the book is stopped while the market might be voided (INVALID is proposed or backed by a vote)");
+        if (outcomes > MAX_AGAINST_OUTCOMES)
+            return closed(`it has ${outcomes} outcomes; at most ${MAX_AGAINST_OUTCOMES}`);
+        if (n !== null && (await this.read(host, "getTrancheBP", [market])).length !== 1) {
+            return closed("it pays by place (a podium market): offers against outcomes need a winner-takes-all market");
+        }
+        return null;
+    }
+    async quoteFillAgainstOffer(market, offerId, units, opts = {}) {
+        const o = optsOf(opts, QUOTE_FILL_AGAINST_KEYS);
+        market = toAddress(market, "market");
+        const id = toUint(offerId, "offerId");
+        const unitsIn = units === "max" ? "max" : parseAmount(units, 18, "units");
+        if (unitsIn === 0n)
+            throw new ValidationError("units", "units must be above 0 (or 'max').");
+        const asks = o.askIds == null ? null : askIdList(o.askIds);
+        return this.fillQuote(market, id, unitsIn, asks);
+    }
+    async fillAgainstOffer(market, offerId, units, opts = {}) {
+        const o = optsOf(opts, FILL_AGAINST_KEYS);
+        market = toAddress(market, "market");
+        const id = toUint(offerId, "offerId");
+        const unitsIn = units === "max" ? "max" : parseAmount(units, 18, "units");
+        if (unitsIn === 0n)
+            throw new ValidationError("units", "units must be above 0 (or 'max').");
+        const asks = o.askIds == null ? null : askIdList(o.askIds);
+        const minIn = optUint(o.minLeftover ?? void 0, "minLeftover");
+        const q = await this.fillQuote(market, id, unitsIn, asks);
+        if (q.blocked)
+            throw new ValidationError(q.blocked.reason, q.blocked.message);
+        if (minIn !== void 0 && minIn > q.leftover.raw) {
+            throw new ValidationError("minLeftover", `minLeftover ${minIn} is above what this fill leaves you now (${q.leftover.raw}): lower it, or omit it.`);
+        }
+        const minLeftover = minIn ?? q.leftover.raw;
+        const host = this.publicHost();
+        const md = await this.marketData(host, market);
+        await this.checkFeePath(host, market, md);
+        await this.refusePausedPair(md);
+        const pairOf = await this.pairOf(md);
+        const tx = await this.send({
+            address: host.address,
+            abi: TrancheMarketAbi,
+            functionName: "fillBundleOffer",
+            args: [market, id, q.askIds, q.units, minLeftover],
+            contract: host.contract
+        });
+        const fills = this.fillsOf(tx, host, market, q.buyer, pairOf);
+        const ev = this.events(tx, TrancheMarketAbi, "BundleOfferFilled", host.address).find((e) => (0, import_viem22.isAddressEqual)(e.marketToken, market) && e.bundleId === id);
+        if (!ev)
+            addMissingEventWarning(tx, host.contract, "BundleOfferFilled", ["pays", "buyerPaid", "leftover"]);
+        return {
+            ...tx,
+            offerId: id,
+            units: q.units,
+            askIds: q.askIds,
+            minLeftover: pairOf(minLeftover),
+            fills,
+            pays: ev ? pairOf(ev.base) : null,
+            buyerPaid: ev ? pairOf(ev.buyerPaid) : null,
+            leftover: ev ? pairOf(ev.leftover) : null
+        };
+    }
+    async fillQuote(market, id, unitsIn, asks) {
+        const host = this.publicHost();
+        const md = await this.marketData(host, market);
+        const n = Number(await this.read(host, "getNumOutcomes", [market]));
+        const offer = againstOfferOf(host, market, id, await this.read(host, "marketBundleOffers", [market, id]), n);
+        const [info, pairOf] = await Promise.all([this.client.mains.get(md.ecosystem), this.pairOf(md)]);
+        const rate = isZeroAddress(offer.buyer) ? 0n : BigInt(await this.client.taxes.getTaxRate(market, offer.buyer));
+        const affordable = offer.pricePerUnit === 0n ? 0n : offer.escrow * PRICE_ONE * PRICE_ONE * 10000n / (offer.pricePerUnit * info.pairUnit * (10000n + rate));
+        const units = unitsIn === "max" ? offer.units < affordable ? offer.units : affordable : unitsIn;
+        const base = units * offer.pricePerUnit * info.pairUnit / (PRICE_ONE * PRICE_ONE);
+        const q = {
+            offerId: id,
+            buyer: offer.buyer,
+            outcomes: offer.outcomes,
+            units,
+            askIds: [],
+            legs: [],
+            pays: pairOf(base),
+            spent: pairOf(0n),
+            leftover: pairOf(0n),
+            blocked: null
+        };
+        const stop = (reason, message2) => ({ ...q, blocked: { reason, message: message2 } });
+        const closed = await this.againstBlock(host, market, md, null);
+        if (closed)
+            return { ...q, blocked: closed };
+        if (!offer.active || units === 0n || units > offer.units) {
+            return stop("bundle", !offer.active ? `Offer against outcomes ${id} is closed (filled or cancelled), or does not exist.` : `Offer ${id} has ${offer.units} units of payout left (raw); ${units} can't fill.`);
+        }
+        const tokenPrice = await this.publicClient.readContract({ address: market, abi: FactoryTokenAbi, functionName: "getPairPrice" });
+        const ceiling = UNIT_CEILING_BP * 10n ** 14n * tokenPrice / info.pairUnit;
+        if (offer.pricePerUnit > ceiling) {
+            return stop("above ceiling", `Offer ${id} pays ${offer.price} per unit, above the ${(0, import_viem22.formatUnits)(ceiling, 18)} a unit fills at now (99% of a market token at its live price): it waits.`);
+        }
+        if (base === 0n || base + base * rate / 10000n > offer.escrow) {
+            return stop("bundle", `Offer ${id}'s money pays for ${affordable} units of payout now (raw); ${units} is more.`);
+        }
+        const rows = await this.client.marketReader.getAllOutcomes(host.address, market);
+        const pot = rows.reduce((t, r) => t + r.totalCost, md.generalPot);
+        if (pot === 0n)
+            return stop("set too small", `Market ${market} is empty (every share was returned): no outcome has a share to buy.`);
+        if (asks !== null && asks.length !== offer.outcomes.length) {
+            return stop("one ask per option", `Offer ${id} pays on ${offer.outcomes.length} outcomes (${offer.outcomes.join(", ")}): give one sell order for each, in outcome order; got ${asks.length}.`);
+        }
+        const book = asks === null ? await this.getMarketOrders(market, { activeOnly: true, host: "public" }) : [];
+        const legs = [];
+        let spent = 0n;
+        for (const [k, outcome] of offer.outcomes.entries()) {
+            const shares = units * rows[outcome].circulatingShares / pot;
+            const fits = (x) => x.active && x.outcomeId === outcome && !x.isMarketPrice && !(0, import_viem22.isAddressEqual)(x.seller, offer.buyer) && shares > 0n && shares <= x.amount && shares * x.pricePerShare * info.pairUnit / (PRICE_ONE * PRICE_ONE) > 0n;
+            let order;
+            if (asks !== null) {
+                order = await this.readOrder(host, market, asks[k]);
+                if (!fits(order)) {
+                    return stop("ask", `Sell order ${asks[k]} can't fill outcome ${outcome}'s leg (${shares} shares, raw): it must be open, of that outcome, priced, not the offer buyer's own, and hold enough.`);
+                }
+            }
+            else {
+                order = book.filter(fits).sort((a, b) => a.pricePerShare < b.pricePerShare ? -1 : a.pricePerShare > b.pricePerShare ? 1 : a.orderId < b.orderId ? -1 : 1)[0];
+                if (!order)
+                    return stop("no ask", `No priced sell order on outcome ${outcome} holds the ${shares} shares (raw) its leg needs (or only the offer buyer's own).`);
+            }
+            const cost = shares * order.pricePerShare * info.pairUnit / (PRICE_ONE * PRICE_ONE);
+            spent += cost;
+            legs.push({ outcome, orderId: order.orderId, seller: order.seller, shares, cost: pairOf(cost) });
+        }
+        const filled = {
+            ...q,
+            askIds: legs.map((l) => l.orderId),
+            legs,
+            spent: pairOf(spent),
+            leftover: pairOf(spent <= base ? base - spent : 0n)
+        };
+        if (spent > base) {
+            return { ...filled, blocked: { reason: "asks above the bundle", message: `The sell orders cost ${spent} together (raw), above the ${base} offer ${id} pays for these units.` } };
+        }
+        return filled;
+    }
     async repriceOrders(market, changes, opts = {}) {
         const o = optsOf(opts, HOST_KEYS);
         market = toAddress(market, "market");
@@ -28005,6 +28904,35 @@ function againstOfferOf(host, market, offerId, r, n) {
         escrow,
         refundable: !isZeroAddress(buyer) && (active || escrow > 0n)
     };
+}
+function saleOfferIds(v) {
+    if (!Array.isArray(v) || v.length === 0 || v.length > MAX_SALE_OFFERS) {
+        throw new ValidationError("offerIds", `offerIds must be an array of 1 to ${MAX_SALE_OFFERS} buy offer ids.`);
+    }
+    const ids = v.map((x) => toUint(x, "offerIds"));
+    if (new Set(ids.map(String)).size !== ids.length)
+        throw new ValidationError("offerIds", "A buy offer may appear once per sale.");
+    return ids;
+}
+function againstList(v) {
+    const list = typeof v === "number" ? [v] : v;
+    if (!Array.isArray(list) || list.length === 0)
+        throw new ValidationError("against", "against must be an outcome (a whole number) or a non-empty array of them.");
+    for (const x of list) {
+        if (typeof x !== "number" || !Number.isInteger(x) || x < 0 || x > 255)
+            throw new ValidationError("outcome", `Outcome must be 0-255, got ${String(x)}.`);
+    }
+    if (new Set(list).size !== list.length)
+        throw new ValidationError("against", "An outcome may appear once in against.");
+    return [...list];
+}
+function askIdList(v) {
+    if (!Array.isArray(v) || v.length === 0)
+        throw new ValidationError("askIds", "askIds must be a non-empty array of sell order ids (one per outcome the offer pays on).");
+    return v.map((x) => toUint(x, "askIds"));
+}
+function maskOf(outcomes) {
+    return outcomes.reduce((m, i) => m | 1n << BigInt(i), 0n);
 }
 function buyOfferOf(host, market, offerId, r) {
     const [buyer, outcomeId, active, amount, pricePerShare, escrow] = r;
@@ -29610,6 +30538,9 @@ var MarketsBase = class extends BaseModule {
     async disableFreeze(market) {
         market = toAddress(market, "market");
         await this.requireCreator(market);
+        if (!await this.publicClient.readContract({ address: market, abi: FactoryTokenAbi, functionName: "frozen" })) {
+            throw new ValidationError("not frozen", `Market ${market} is not frozen: anyone can already bet on it, so there is nothing to end. Nothing was sent.`);
+        }
         const tx = await this.send({ address: this.address, abi: HOST_ABI, functionName: "disableFreeze", args: [market], contract: this.contractName });
         const lifted = this.events(tx, FactoryTokenAbi, "FreezeLifted", market).length > 0;
         if (!lifted)
@@ -30168,6 +31099,9 @@ var PredictionMarketsModule = class extends MarketsBase {
         const raw = typeof amount === "bigint" ? toUint(amount, "amount") : parseAmount(amount, (await this.client.mains.tokenMeta(input)).decimals);
         if (raw === 0n)
             throw new ValidationError("amount", "amount must be above 0.");
+        const closed = await this.setsBlock(market, md);
+        if (closed)
+            throw new ValidationError(closed.reason, closed.message);
         return this.mintQuote(market, md, input, raw, minter, null);
     }
     async mintQuote(market, md, input, raw, minter, slippageBps) {
@@ -30746,7 +31680,7 @@ var PrivateMarketsModule = class extends MarketsBase {
     }
     async precheckBuyHost(market, md, buyer, closed) {
         const [canBuy, firstVote] = await Promise.all([
-            md.isPrivate ? this.canUserBuy(market, buyer) : Promise.resolve(true),
+            md.isPrivate ? this.invited(market, buyer) : Promise.resolve(true),
             this.getFirstVoteTime(market)
         ]);
         if (!canBuy)
@@ -30996,6 +31930,10 @@ var PrivateMarketsModule = class extends MarketsBase {
     async canUserBuy(market, user) {
         market = toAddress(market, "market");
         user = toAddress(user, "user");
+        const md = await this.requireMarket(market);
+        return md.isPrivate ? this.invited(market, user) : true;
+    }
+    async invited(market, user) {
         return this.publicClient.readContract({ address: this.address, abi: TrancheMarketPrivateAbi, functionName: "userCanBuyEvent", args: [market, user] });
     }
     async getVoterPanel(market) {
@@ -35877,6 +36815,7 @@ function maskApiKey(key) {
     MARKET_APPROVAL_DOMAIN,
     MARKET_APPROVAL_TYPES,
     MAX_MATCH_PIECES,
+    MAX_SALE_OFFERS,
     MAX_SET_OUTCOMES,
     MAX_SWEEP_ORDERS,
     MAX_SYNC_MS,
@@ -35988,6 +36927,7 @@ function maskApiKey(key) {
     parseAgentMetadataUri,
     parseAmount,
     quotePartialSell,
+    rankMains,
     rankingKey,
     readCoreLoan,
     readSyncQueueFile,

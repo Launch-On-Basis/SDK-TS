@@ -1239,10 +1239,17 @@ export abstract class MarketsBase extends BaseModule {
     };
   }
 
-  /** End the market token's whitelist (frozen) phase. Creator only. `frozen` is false once the token logged `FreezeLifted`. */
+  /**
+   * End the market token's whitelist (frozen) phase. Creator only. A market that is not frozen (its presale over, or
+   * never invite-only) is refused before sending ('not frozen': nothing would change). `frozen` is false once the token
+   * logged `FreezeLifted`.
+   */
   async disableFreeze(market: Address): Promise<MarketDisableFreezeResult> {
     market = toAddress(market, 'market');
     await this.requireCreator(market);
+    if (!(await this.publicClient.readContract({ address: market, abi: FactoryTokenAbi, functionName: 'frozen' }))) {
+      throw new ValidationError('not frozen', `Market ${market} is not frozen: anyone can already bet on it, so there is nothing to end. Nothing was sent.`);
+    }
     const tx = await this.send({ address: this.address, abi: HOST_ABI, functionName: 'disableFreeze', args: [market], contract: this.contractName });
     const lifted = this.events(tx, FactoryTokenAbi, 'FreezeLifted', market).length > 0;
     if (!lifted) addMissingEventWarning(tx, 'FactoryToken', 'FreezeLifted', ['frozen']);

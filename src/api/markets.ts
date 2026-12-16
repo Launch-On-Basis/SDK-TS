@@ -440,11 +440,12 @@ export interface MarketResolution {
     veto: RawAmount | null;
   } | null;
   /**
-   * When a proposal is accepted (unix s): `house` = BASIS house wallets, 0 = any result at any time on a dated market,
-   * so a market can have a live proposal before its close; `public` = every other wallet, from the results time (after
-   * the house window once betting has closed). Both 0 on an open-ended market. null once a proposal stands.
+   * When a proposal is accepted (unix s): `house` = BASIS house wallets, always null (any result at any time, so a
+   * dated market can have a live proposal before its close); `public` = every other wallet, from the results time
+   * (after the house window once betting has closed). A field is null when proposing is open right away (the house
+   * always; everyone on an open-ended market or one whose result can come any time). null once a proposal stands.
    */
-  canProposeAt: { house: number; public: number } | null;
+  canProposeAt: { house: number | null; public: number | null } | null;
   proposal: {
     proposer: string;
     originalKey: string;

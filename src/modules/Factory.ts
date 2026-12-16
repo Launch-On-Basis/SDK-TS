@@ -73,7 +73,7 @@ export interface CreateTokenParams {
    */
   hybridMultiplier: number | bigint;
   /**
-   * Launch liquidity in basis points of the main's seed: 1000-100000, i.e. 10% to 1000%. Higher also means a larger
+   * Launch liquidity in basis points of the main's seed: 5000-100000, i.e. 50% to 1000%. Higher also means a larger
    * launch supply (see `reversed`).
    */
   startLP: number | bigint;
@@ -541,8 +541,8 @@ export class FactoryModule extends BaseModule {
     if (frozen && presaleTokens === 0n) {
       throw new ValidationError('frozen needs presale', 'A frozen (invite-only) token needs presaleTokens > 0.');
     }
-    if (startLP < 1000n || startLP > 100000n) {
-      throw new ValidationError('invalid starting LP', `startLP is basis points of the main's seed, 1000-100000 (10%-1000%); got ${startLP}.`);
+    if (startLP < 5000n || startLP > 100000n) {
+      throw new ValidationError('invalid starting LP', `startLP is basis points of the main's seed, 5000-100000 (50%-1000%); got ${startLP}.`);
     }
     if (supplyMultiplier < 1n || supplyMultiplier > maxSupplyMultiplier) {
       throw new ValidationError('invalid supply multiplier', `supplyMultiplier must be 1-${maxSupplyMultiplier} for ${info.symbol}, got ${supplyMultiplier}.`);
